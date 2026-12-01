@@ -36,8 +36,8 @@ def test_diagnostics_count_scoped_delays_pending_costs_and_outbox_outcomes(engin
         first = route(env.input_id)
         second = payload(message_id="Om_Diagnostics2", body="@_user_1 请修复另一个导出问题")
         second["event"]["message"]["thread_id"] = "Ot_Diagnostics2"
-        receipt = env.runtime.webhook(signed(env.source, second))
-        route(receipt["receipt"]["input_ids"][0])
+        receipt = env.runtime.receive(signed(env.source, second))
+        route(receipt.input_ids[0])
         initial = group_diagnostics(engine, source, "active")
         assert initial["ingress"]["received_to_routed_seconds"] >= 0
         assert initial["ingress"]["last_routed_at"] <= initial["observed_at"]

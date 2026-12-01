@@ -63,3 +63,12 @@ def test_legacy_freeze_and_unrelated_request_cannot_verify_same_tree(tmp_path):
         assert result["status"] == "incomplete"
         assert result["checks"][0]["requirement_id"] == "requirement-scope"
         assert not (tmp_path / digest(request)).exists()
+
+
+def test_requirement_digest_preserves_code_identifiers_and_whitespace():
+    from mgar_v3.super_agent.source_group_verifier import requirement_sha256
+
+    source = "修复 @cache 装饰器，保留字符串 'a  b'"
+    assert requirement_sha256("@_user_9 " + source) == requirement_sha256(source + " @_user_1")
+    assert requirement_sha256(source) != requirement_sha256(source.replace("@cache", "@timeout"))
+    assert requirement_sha256(source) != requirement_sha256(source.replace("a  b", "a b"))

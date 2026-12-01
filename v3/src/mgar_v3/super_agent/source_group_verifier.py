@@ -75,9 +75,11 @@ class RepairVerifierConfig(Model):
 
 
 def requirement_sha256(text: str) -> str:
-    from mgar_v3.super_agent.source_coding_experiment import canonical_request
-
-    return sha256(canonical_request(text).encode()).hexdigest()
+    # Only the platform's boundary mention is incidental. Code, decorators,
+    # email domains, punctuation and whitespace inside the requirement stay exact.
+    text = re.sub(r"^@_user_[0-9]+(?=\s|$)", "", text.strip()).strip()
+    text = re.sub(r"(?:^|\s)@_user_[0-9]+$", "", text).strip()
+    return sha256(text.encode("utf-8")).hexdigest()
 
 
 def current_requirement(core: SourceCoding, conn: Connection, mandate: CodingMandate) -> str:
