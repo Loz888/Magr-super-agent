@@ -48,7 +48,7 @@ from mgar_v3.super_agent.source_coding_trial import (
     authorize_trial,
     current_trial,
 )
-from mgar_v3.super_agent.source_group_verifier import RepairVerifierConfig
+from mgar_v3.super_agent.source_group_verifier import RepairVerifierConfig, review_patch
 from mgar_v3.super_agent.source_scheduler_domain import (
     ResourceRequest,
     SchedulerClaimRequest,
@@ -305,11 +305,11 @@ class SourceCodingExperiment:
             keeper = threading.Thread(target=heartbeat, name="sa22-coding-lease", daemon=True)
             keeper.start()
             result = core.run(session["bearer"], request)
-            with core.guard(session["bearer"], request):
+            with core.guard(session["bearer"], request) as (mandate, _):
                 raw = self.registry.open_task_workspace(
                     self.runtime_profile.driver.registration, str(assignment_id)
                 )
-                patch = raw.diff()
+                patch = review_patch(raw, mandate.grant)
                 artifact = self.artifacts / str(request.run_id)
                 artifact.mkdir(parents=True, mode=0o700, exist_ok=True)
                 (artifact / "patch.diff").write_text(patch)

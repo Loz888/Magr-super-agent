@@ -9,18 +9,50 @@ import pytest
 from sa06_support import CHAT_ID, SENDER_ID, payload, signed
 from sa13_runtime_support import GOOD
 from sa22_coding_support import coding_environment
-from sa22_group_verifier_support import LOCK, PYTHON, configure_verifier
+from sa22_group_verifier_support import LOCK, PYTHON, SECOND_REQUEST, configure_verifier
 
+from mgar_v3.coordination.engine import Engine
 from mgar_v3.effects.dispatcher import Dispatcher
 from mgar_v3.super_agent.source_case_experiments import SourceCaseExperiments
+from mgar_v3.super_agent.source_coding_experiment import SourceCodingExperiment
 from mgar_v3.super_agent.source_feishu_channel import FeishuNotificationTransport
+from mgar_v3.super_agent.source_group_routing import route_group_input
+
+
+def test_restarted_controller_returns_the_original_admission(engine, tmp_path):
+    env = coding_environment(engine, tmp_path)
+    one = env.experiment.submit(env.input_id)
+    engine.close()
+    other = Engine(engine.settings, engine.artifacts)
+    try:
+        other.source_ingress.cipher = engine.source_ingress.cipher
+        old = env.experiment
+        other.source_coding.register_profile(old.profile)
+        cloned = SourceCodingExperiment(
+            other, old.cookie, old.profile, old.runtime_profile, old.registry, old.artifacts
+        )
+        two = cloned.submit(env.input_id)
+        assert (one["run_id"], one["ticket_id"]) == (two["run_id"], two["ticket_id"])
+        with other.transaction() as conn:
+            assert (
+                conn.execute("SELECT count(*) n FROM app.sa_coding_bindings").fetchone()["n"] == 1
+            )
+            assert (
+                conn.execute("SELECT count(*) n FROM app.sa_scheduler_queue").fetchone()["n"] == 1
+            )
+            assert conn.execute("SELECT count(*) n FROM app.usage_calls").fetchone()["n"] == 0
+    finally:
+        other.close()
+        env.close()
 
 
 @pytest.mark.skipif(
     not (LOCK.is_file() and PYTHON.is_file()),
     reason="requires built R03 lock and separate installed Harness",
 )
-def test_two_senders_interleaved_admission_worker_and_lost_ack(engine, tmp_path, monkeypatch):
+def test_two_senders_interleaved_admission_worker_and_lost_ack(
+    engine, tmp_path, monkeypatch, record_testsuite_property
+):
     second_sender = "Ou_Second-Group-User"
     configure_verifier(engine, tmp_path, monkeypatch)
     edits = {}
@@ -32,9 +64,26 @@ def test_two_senders_interleaved_admission_worker_and_lost_ack(engine, tmp_path,
         additional_topics=("Ot_First", "Ot_Second"),
         additional_senders=(second_sender,),
         native_thread_id="Ot_First",
+        body_ttl_seconds=600,
     )
     edits[env.input_id] = GOOD
     manager = SourceCaseExperiments(engine, {}, env.experiment)
+
+    def route(input_id):
+        result = route_group_input(
+            engine,
+            env.source.cookie,
+            input_id,
+            source_id=env.source.source_id,
+            repository=engine.settings.repository,
+            base_commit=env.experiment.profile.repository.base_commit,
+            submit=manager.admit,
+            shadow=False,
+        )
+        assert result["source_instance_id"] == env.source.source_id
+        assert result["mode"] == "active" and result["action"] == "create"
+        return result
+
     entered, resume, claimed, delivered = Event(), Event(), Event(), Event()
     claim = engine.source_scheduler.claim
 
@@ -48,10 +97,8 @@ def test_two_senders_interleaved_admission_worker_and_lost_ack(engine, tmp_path,
 
     monkeypatch.setattr(engine.source_scheduler, "claim", held_claim)
     try:
-        first = manager.admit(env.input_id)
-        second_message = payload(
-            sender=second_sender, message_id="Om_Second", body="请修复 src/calc.py 的错误 @_user_1"
-        )
+        first = route(env.input_id)
+        second_message = payload(sender=second_sender, message_id="Om_Second", body=SECOND_REQUEST)
         second_message["event"]["message"]["thread_id"] = "Ot_Second"
         delivery = signed(env.source, second_message)
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -61,12 +108,13 @@ def test_two_senders_interleaved_admission_worker_and_lost_ack(engine, tmp_path,
                 receipt = env.runtime.receive(delivery)
                 (second_input,) = receipt.input_ids
                 edits[second_input] = GOOD.replace("sum(values)", "sum(values, start=0)")
+                second = route(second_input)
                 answer = manager(second_input)
-                second = manager.admit(second_input)
                 assert str(second["ticket_id"]) in answer and str(first["ticket_id"]) not in answer
                 assert second["ticket_id"] != first["ticket_id"]
                 replay = env.runtime.receive(delivery)
                 assert replay.input_ids == receipt.input_ids
+                assert route(replay.input_ids[0]) == second
                 assert manager(replay.input_ids[0]) == answer
                 assert not env.requests
                 with engine.transaction() as conn:
@@ -179,6 +227,34 @@ def test_two_senders_interleaved_admission_worker_and_lost_ack(engine, tmp_path,
                     "n"
                 ]
                 == 2
+            )
+        for target, thread, message_path in (
+            (first, "Ot_First", next(c["path"] for c in sends if "/Om_Second/" not in c["path"])),
+            (second, "Ot_Second", next(c["path"] for c in sends if "/Om_Second/" in c["path"])),
+        ):
+            result = next(row for row in results if row["run_id"] == target["run_id"])
+            usage = next(row for row in calls if row["run_id"] == target["run_id"])
+            record_testsuite_property(
+                thread,
+                json.dumps(
+                    {
+                        "ticket_id": str(target["ticket_id"]),
+                        "run_id": str(target["run_id"]),
+                        "coding_id": str(target["coding_id"]),
+                        "status": result["status"],
+                        "final_tree": result["final_tree_sha256"],
+                        "patch_sha256": result["diff_sha256"],
+                        "baseline_ref": result["report"]["baseline_ref"],
+                        "final_ref": result["report"]["final_ref"],
+                        "super_agent_commit": result["report"]["request"]["super_agent_commit"],
+                        "harness_commit": result["report"]["request"]["harness_commit"],
+                        "controlled_reply_path": message_path,
+                        "controlled_sends": sum(c["path"] == message_path for c in sends),
+                        "controlled_calls": usage["n"],
+                        "controlled_settled_micros": int(usage["paid"]),
+                    },
+                    sort_keys=True,
+                ),
             )
     finally:
         resume.set()

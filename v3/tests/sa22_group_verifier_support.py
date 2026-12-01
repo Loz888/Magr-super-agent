@@ -10,7 +10,7 @@ from sa13_runtime_support import git
 
 from mgar_v3.domain import digest
 from mgar_v3.harness.workspace import _scan, _tree_hash
-from mgar_v3.super_agent.source_group_verifier import RepairVerifierConfig
+from mgar_v3.super_agent.source_group_verifier import RepairVerifierConfig, requirement_sha256
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = Path(os.environ.get("SA22_HARNESS_CHECKOUT", ROOT.parents[1] / "MAGR-Harness"))
@@ -18,6 +18,8 @@ PYTHON = Path(
     os.environ.get("SA22_HARNESS_PYTHON", HARNESS / "v3/.local/evaluation-venv/bin/python")
 )
 LOCK = ROOT / ".local/r03/sandbox-lock.json"
+FIRST_REQUEST = "请修复 src/calc.py 中 total 的计算错误，保持测试不变 @_user_1"
+SECOND_REQUEST = "请修复 src/calc.py 的 total 求和错误，单元素 [3] 应返回 3 @_user_1"
 PROBE = """import hashlib,json,subprocess,sys
 from pathlib import Path
 from uuid import uuid4
@@ -70,6 +72,9 @@ def configure_verifier(engine, tmp_path, monkeypatch, independent=True):
                 probe_id="sums",
                 case_ids=("one",),
                 expected_failure_id="one",
+                requirement_sha256s=tuple(
+                    requirement_sha256(text) for text in (FIRST_REQUEST, SECOND_REQUEST)
+                ),
             )
         return install(*args, **kwargs)
 

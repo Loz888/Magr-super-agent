@@ -111,6 +111,7 @@ def test_saved_edit_survives_worker_sigkill_through_verified_delivery_plan(
                 marker.write_text(
                     json.dumps(
                         {
+                            "run_id": str(session.request.run_id),
                             "operation_id": str(operation["operation_id"]),
                             "tree": tree,
                             "epoch": session.request.epoch,
@@ -151,6 +152,7 @@ def test_saved_edit_survives_worker_sigkill_through_verified_delivery_plan(
         fresh.recover()
         recovered = manager.run_one()
         assert recovered and recovered["run_id"] == target["run_id"]
+        assert str(recovered["run_id"]) == edit["run_id"]
         assert recovered["epoch"] == edit["epoch"] + 1
         assert recovered["verification"] == ("incomplete" if lost_second_receipt else "verified")
         assert manager.run_one() is None
@@ -170,7 +172,13 @@ def test_saved_edit_survives_worker_sigkill_through_verified_delivery_plan(
                 "return sum(values)" in result["patch"]
                 and result["final_tree_sha256"] == edit["tree"]
             )
-            if not lost_second_receipt:
+            if lost_second_receipt:
+                assert conn.execute(
+                    "SELECT state FROM app.sa_coding_operations WHERE kind='model' "
+                    "AND usage_call_id=%s",
+                    (ledger[1]["call_id"],),
+                ).fetchall() == [{"state": "unknown"}]
+            else:
                 assert result["report"]["request"]["ticket_id"] == str(target["ticket_id"])
                 assert result["report"]["request"]["execution_epoch"] == recovered["epoch"]
             assert conn.execute(

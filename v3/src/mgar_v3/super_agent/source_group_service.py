@@ -34,6 +34,8 @@ from mgar_v3.super_agent.source_feishu_channel import (
     FeishuNotificationChannel,
     FeishuNotificationTransport,
 )
+from mgar_v3.super_agent.source_group_checkout import GroupProjection, check_checkout
+from mgar_v3.super_agent.source_group_diagnostics import group_diagnostics
 from mgar_v3.super_agent.source_group_verifier import RepairVerifierConfig
 from mgar_v3.super_agent.source_notification_ports import NotificationProfile
 from mgar_v3.super_agent.source_operations_client import private_model
@@ -47,6 +49,7 @@ class GroupProfile(Model):
     actor_id: str
     additional_actor_ids: tuple[str, ...] = ()
     source_root: Path
+    projection: GroupProjection | None = Field(default=None, exclude_if=lambda value: value is None)
     state_root: Path
     upstream_tree: Sha
     repository_id: int = Field(gt=0)
@@ -179,6 +182,14 @@ class GroupService:
             ).fetchone()
         if current is None and not install:
             return None
+        materialized = check_checkout(
+            profile.source_root,
+            profile.state_root,
+            source.repository,
+            source.base_commit,
+            profile.upstream_tree,
+            profile.projection,
+        )
         if not self.engine.settings.deepseek_api_key:
             raise DomainError("GROUP_MODEL_UNCONFIGURED", "Model credential unavailable", 409)
         if self.model_http is None:
@@ -214,6 +225,7 @@ class GroupService:
             repository_id=profile.repository_id,
             maximum_project_micros=profile.maximum_project_micros,
             existing_trial=current,
+            expected_materialized=materialized,
             repair_verifier=profile.repair_verifier,
         )
         self.manager = SourceCaseExperiments(self.engine, {}, experiment)
@@ -284,12 +296,17 @@ class GroupService:
                         "command": list(profile.baseline_command),
                         "image_id": profile.image_id,
                         "maximum_project_micros": profile.maximum_project_micros,
-                        "independent_verifier": profile.repair_verifier is not None,
+                        "independent_verifier": bool(
+                            profile.repair_verifier and profile.repair_verifier.requirement_sha256s
+                        ),
                     }
                 )
         return {
             "mode": self.config.mode,
             "scope": scope,
+            "diagnostics": group_diagnostics(self.engine, source.source_id, self.config.mode)
+            if source
+            else None,
             "platform_connected": connected and "socket" not in self.errors,
             "can_accept": bool(
                 receive

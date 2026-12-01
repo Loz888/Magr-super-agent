@@ -92,6 +92,7 @@ def build_case_experiment(
     repository_id: int = 1438269299,
     maximum_project_micros: int = 2000000,
     existing_trial: dict[str, Any] | None = None,
+    expected_materialized: tuple[str, str] | None = None,
     repair_verifier: RepairVerifierConfig | None = None,
 ) -> SourceCodingExperiment:
     """Install one explicit Owner trial without replacing scheduler configuration.
@@ -196,6 +197,10 @@ def build_case_experiment(
         if existing_trial is None
         else registry.open_task_workspace(registration, "sa22-case-initial-snapshot")
     ).snapshot()
+    if expected_materialized is not None and expected_materialized != (
+        registration.base_commit, snapshot.tree_hash
+    ):
+        raise DomainError("GROUP_CHECKOUT_MISMATCH", "Registered snapshot differs from freeze", 409)
     input_bound = getattr(model, "context_tokens", 32768)
     if type(input_bound) is not int or not 4096 <= input_bound <= 262144:
         raise DomainError("SOURCE_CASE_MODEL_INPUT_BOUND", "Bounded model context required", 403)

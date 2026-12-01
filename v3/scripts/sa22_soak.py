@@ -344,11 +344,15 @@ class Workload:
         code = workspace / "src"
         code.mkdir(parents=True, exist_ok=True)
         code.chmod(0o755)
-        (code / "probe.py").write_text(
+        probe = code / "probe.py"
+        probe.write_text(
             "import os\nassert os.geteuid() != 0\n"
             f"assert sum(range({number + 4})) == {(number + 3) * (number + 4) // 2}\n"
             "print('SA22_CONTROLLED_SANDBOX_OK')\n"
         )
+        # Only this synthetic program is mounted read-only for the sandbox uid.
+        # Private credentials, samples and CAS stay outside the mount.
+        probe.chmod(0o644)
         grant = CapabilityGrant(
             actor="owner",
             workspace_id="sa22-controlled-soak",
@@ -383,10 +387,10 @@ class Workload:
             grant,
             CancellationToken(),
         )
-        if receipt.status != "passed" or receipt.exit_code != 0:
-            raise RuntimeError("CONTROLLED_SANDBOX_FAILED")
         artifact = self.engine.artifacts.put(receipt.model_dump_json().encode())
         self.engine.artifacts.read(artifact)
+        if receipt.status != "passed" or receipt.exit_code != 0:
+            raise RuntimeError(f"CONTROLLED_SANDBOX_FAILED:{receipt.exit_code}:{artifact}")
         return {
             "artifact_sha256": artifact,
             "tree_hash": broker.workspace_tree_hash(),

@@ -2720,6 +2720,8 @@
   "SA22-CLOUD-GROUP": {
     "tests": [
       "tests/test_sa22_group_service.py",
+      "tests/test_sa22_group_checkout.py",
+      "tests/test_sa22_group_diagnostics.py",
       "tests/test_group_routing.py",
       "tests/test_sa22_cloud_connection.py",
       "tests/test_group_reply_scope.py",
@@ -2728,6 +2730,7 @@
       "tests/test_sa22_group_admission.py",
       "tests/test_group_repair_review.py",
       "tests/test_group_saved_edit_recovery.py",
+      "tests/test_group_fault_isolation.py",
       "tests/test_sa22_coding_transport_loss.py",
       "tests/test_source_notification_integration.py::test_remote_acceptance_response_loss_is_unknown_then_query_only",
       "tests/test_source_notification_integration.py::test_no_reliable_query_retains_unknown_and_waits_manual",
@@ -2738,6 +2741,27 @@
       "environment": "Dedicated real PostgreSQL databases, CAS and pinned Docker image, controlled Feishu and model transports",
       "verifier": "Separately installed Harness CLI, fixed commits, predeclared regression and original tests",
       "scope": "Cloud group engineering and fault qualification. Continuous window, independent routing holdout, live pilot and formal release are tracked separately."
+    }
+  },
+  "SA22-CLOUD-CALLERS": {
+    "tests": [
+      "tests/test_sa22_await_independent.py",
+      "tests/test_sa22_case_display_quote.py",
+      "tests/test_sa22_initial_editable_files.py",
+      "tests/test_sa22_interrupted_case_retry.py",
+      "tests/test_sa22_reviewed_case_retry.py",
+      "tests/test_sa22_sandbox_io_recovery.py",
+      "tests/test_sa22_test_cwd_default.py",
+      "tests/test_sa22_thinking_max.py::test_code_thinking_replays_exact_scoped_encrypted_history_across_actual_tool_rounds",
+      "tests/test_sa22_thinking_max.py::test_local_model_input_rejection_is_known_zero_without_refunding_any_remote_unknown",
+      "tests/test_sa22_token_receipts.py",
+      "tests/test_sa22_tool_inventory.py",
+      "tests/test_sa22_trial_review.py",
+      "tests/test_sa22_worker_scope_repair.py"
+    ],
+    "timeout_seconds": 3600,
+    "components": {
+      "scope": "Existing registered callers changed to enqueue and then run the background worker; preserve their original permission, recovery, tool and accounting assertions"
     }
   },
   "SAV1-22-SANDBOX-IO-RECOVERY-R1": {

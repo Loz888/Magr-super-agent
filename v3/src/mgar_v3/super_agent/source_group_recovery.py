@@ -10,11 +10,15 @@ from uuid import UUID
 
 from mgar_v3.domain import DomainError, digest
 from mgar_v3.super_agent.source_coding_domain import within
+from mgar_v3.super_agent.source_group_routing import group_context
 from mgar_v3.super_agent.source_group_verifier import (
+    current_requirement,
     evaluate_candidate,
     missing,
     repair_request,
+    review_patch,
     save_result,
+    unmatched_requirement,
 )
 
 if TYPE_CHECKING:
@@ -33,13 +37,14 @@ def committed_edit(
     core, request = session.core, session.request
     config = session.profile.repair_verifier
     with core.engine.transaction() as conn:
-        core.current(conn, session.bearer, request, tree_sha256=tree)
+        mandate, _ = core.current(conn, session.bearer, request, tree_sha256=tree)
         session.journal._known(conn, operation, "ok", operation_receipt)
         if not conn.execute(
             "SELECT 1 FROM app.run_events WHERE run_id=%s AND kind='group_edit_saved' "
             "AND safe_payload->>'operation_id'=%s",
             (request.run_id, str(operation["operation_id"])),
         ).fetchone():
+            _, context = group_context(core.engine, conn, mandate)
             core.engine._event(
                 conn,
                 request.run_id,
@@ -49,8 +54,10 @@ def committed_edit(
                 epoch=request.epoch,
                 tree_sha256=tree,
                 operation_receipt=operation_receipt,
-                patch_sha256=sha256(session.raw.diff().encode()).hexdigest(),
+                context_sha256=context,
+                patch_sha256=sha256(review_patch(session.raw, mandate.grant).encode()).hexdigest(),
                 verifier_freeze=digest(config.model_dump(mode="json")) if config else None,
+                requirement_sha256=current_requirement(core, conn, mandate) if config else None,
             )
 
 
@@ -92,6 +99,12 @@ def _eligible(
     run = engine._run(conn, row["run_id"])
     queue = scheduler._queue_row(conn, row["queue_id"])
     engine.source_coding.source_authority(conn, run, queue)
+    _, mandate = engine.source_coding._mandate(conn, row["run_id"])
+    _, context = group_context(engine, conn, mandate)
+    if context != row["edit"]["context_sha256"]:
+        return None
+    if experiment.runtime_profile.repair_verifier:
+        row["requirement_sha256"] = current_requirement(engine.source_coding, conn, mandate)
     return row
 
 
@@ -101,6 +114,17 @@ def _recover(experiment: SourceCodingExperiment, attempt_id: UUID) -> dict[str, 
         row = _eligible(experiment, conn, attempt_id)
         if row is None:
             return None
+        # Lease expiry can fence the assignment while the controller remains online.
+        # Preserve the original dispatch IDs and reservations just as startup recovery does.
+        if row["state"] in {"ready", "running"}:
+            core = engine.source_coding
+            core._fence(conn, core.binding(conn, row["coding_id"]), "LEASE_EXPIRED")
+        for call in conn.execute(
+            "UPDATE app.usage_calls SET status='unknown' WHERE run_id=%s AND status='reserved' "
+            "RETURNING call_id",
+            (row["run_id"],),
+        ).fetchall():
+            engine._event(conn, row["run_id"], "model_usage_unknown", call_id=str(call["call_id"]))
         unresolved = conn.execute(
             "SELECT 1 FROM app.usage_calls WHERE run_id=%s AND status IN ('reserved','unknown') "
             "UNION ALL SELECT 1 FROM app.sa_coding_operations WHERE attempt_id=%s "
@@ -117,7 +141,8 @@ def _recover(experiment: SourceCodingExperiment, attempt_id: UUID) -> dict[str, 
             return None
         if any(not within(path, experiment.profile.grant.read_paths) for path in raw._baseline):
             raise DomainError("GROUP_RECOVERY_SCOPE", "Saved workspace exceeds the read scope", 403)
-        snapshot, patch = raw.snapshot(), raw.diff()
+        snapshot = raw.snapshot()
+        patch = review_patch(raw, experiment.profile.grant)
         edit = row["edit"]
         if (
             raw.manifest.task_id != str(row["assignment_id"])
@@ -132,6 +157,11 @@ def _recover(experiment: SourceCodingExperiment, attempt_id: UUID) -> dict[str, 
         report = missing("Independent verifier was not frozen before the original Worker edit")
         if unresolved:
             report = missing("Pending model cost or edit outcome requires reconciliation")
+        elif config and (
+            row["requirement_sha256"] != edit.get("requirement_sha256")
+            or row["requirement_sha256"] not in config.requirement_sha256s
+        ):
+            report = unmatched_requirement()
         elif config and digest(config.model_dump(mode="json")) == edit["verifier_freeze"]:
             baseline = (
                 config.state_root
@@ -148,12 +178,14 @@ def _recover(experiment: SourceCodingExperiment, attempt_id: UUID) -> dict[str, 
                     epoch=row["current_epoch"],
                     tree=snapshot.tree_hash,
                 )
-                report = evaluate_candidate(config, baseline, snapshot, request)
+                report = evaluate_candidate(config, baseline, snapshot, request,
+                                            requirement=row["requirement_sha256"])
         with engine.transaction() as conn:
             current = _eligible(experiment, conn, attempt_id)
             if (
                 current is None
                 or current["edit"] != edit
+                or current.get("requirement_sha256") != row.get("requirement_sha256")
                 or current["current_epoch"] != row["current_epoch"]
                 or raw.tree_hash() != snapshot.tree_hash
             ):

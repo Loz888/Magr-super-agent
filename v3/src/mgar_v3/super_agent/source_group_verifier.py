@@ -19,10 +19,14 @@ from pydantic import Field, model_validator
 
 from mgar_v3.domain import DomainError, Model, digest
 from mgar_v3.harness.contracts import WorkspaceSnapshot
+from mgar_v3.super_agent.source_coding_domain import within
 from mgar_v3.super_agent.source_group_verifier_exec import installed_matches
 
 if TYPE_CHECKING:
     from mgar_v3.coordination.engine import Connection
+    from mgar_v3.harness.workspace import TaskWorkspace
+    from mgar_v3.super_agent.source_coding import SourceCoding
+    from mgar_v3.super_agent.source_coding_domain import CodingGrant, CodingMandate
     from mgar_v3.super_agent.source_coding_runtime import _Attempt
 
 Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -50,12 +54,17 @@ class RepairVerifierConfig(Model):
     probe_id: CaseId
     case_ids: tuple[CaseId, ...] = Field(min_length=1, max_length=128)
     expected_failure_id: CaseId
+    requirement_sha256s: tuple[Hash, ...] = Field(
+        default=(), max_length=128, exclude_if=lambda value: not value
+    )
 
     @model_validator(mode="after")
     def validate_freeze(self) -> Self:
         if (self.expected_failure_id not in self.case_ids
                 or len(set(self.case_ids)) != len(self.case_ids)):
             raise ValueError("Freeze a distinct case list and its expected failing assertion")
+        if len(self.requirement_sha256s) != len(set(self.requirement_sha256s)):
+            raise ValueError("Approved requirement hashes must be distinct")
         if any(not path.is_absolute() for path in (
             self.python, self.harness_checkout, self.state_root, self.probe_root, self.image_lock,
         )):
@@ -63,6 +72,30 @@ class RepairVerifierConfig(Model):
         if self.super_agent_checkout is not None and not self.super_agent_checkout.is_absolute():
             raise ValueError("Super-Agent checkout must be absolute")
         return self
+
+
+def requirement_sha256(text: str) -> str:
+    from mgar_v3.super_agent.source_coding_experiment import canonical_request
+
+    return sha256(canonical_request(text).encode()).hexdigest()
+
+
+def current_requirement(core: SourceCoding, conn: Connection, mandate: CodingMandate) -> str:
+    from mgar_v3.super_agent.source_group_routing import group_context
+
+    original = requirement_sha256(core.fresh_context(conn, mandate))
+    _, revision = group_context(core.engine, conn, mandate)
+    if revision == mandate.context_sha256:
+        return original
+    # An amended requirement needs its own approval. The context revision binds the
+    # exact applicable source references, including bytes omitted from model excerpts.
+    return digest({"original_requirement_sha256": original, "group_context_revision": revision})
+
+
+def unmatched_requirement() -> dict[str, Any]:
+    return {"requirement_id": "sa22-independent-regression", "status": "incomplete",
+            "checks": [{"requirement_id": "requirement-scope", "status": "missing",
+                        "detail": "No frozen independent regression for this task requirement"}]}
 
 
 def missing(reason: str) -> dict[str, Any]:
@@ -153,6 +186,10 @@ def _current_super_agent(config: RepairVerifierConfig) -> bool:
 
 
 def prepare(session: _Attempt, config: RepairVerifierConfig) -> Path:
+    with session.core.engine.transaction() as conn:
+        scope = current_requirement(session.core, conn, session.mandate)
+    if scope not in config.requirement_sha256s:
+        raise DomainError("GROUP_REPAIR_REQUIREMENT", "No frozen regression for this task", 409)
     repository = session.mandate.repository
     if (config.repository != repository.repository or config.base_commit != repository.base_commit
             or config.baseline_tree != repository.materialized_tree_sha256):
@@ -198,11 +235,15 @@ def evaluate(session: _Attempt, config: RepairVerifierConfig, baseline: Path,
     request = repair_request(config, ticket_id=session.mandate.target.ticket_id,
                              run_id=session.request.run_id, coding_id=session.request.coding_id,
                              epoch=session.request.epoch, tree=snapshot.tree_hash)
-    return evaluate_candidate(config, baseline, snapshot, request)
+    with session.core.engine.transaction() as conn:
+        scope = current_requirement(session.core, conn, session.mandate)
+    return evaluate_candidate(config, baseline, snapshot, request, requirement=scope)
 
 
 def evaluate_candidate(config: RepairVerifierConfig, baseline: Path, snapshot: WorkspaceSnapshot,
-                       request: dict[str, Any]) -> dict[str, Any]:
+                       request: dict[str, Any], *, requirement: str | None) -> dict[str, Any]:
+    if requirement not in config.requirement_sha256s:
+        return unmatched_requirement()
     directory = baseline.parent / digest(request)
     seal = directory / "final"
     _tree(snapshot, seal)
@@ -230,25 +271,44 @@ def evaluate_candidate(config: RepairVerifierConfig, baseline: Path, snapshot: W
             return missing("Registered Harness evidence could not be confirmed")
         if not _current_super_agent(config):
             return missing("Installed Super-Agent changed after the verifier freeze")
-        return checked
+        return {**checked, "matched_requirement_sha256": requirement}
     except (DomainError, OSError, ValueError, subprocess.SubprocessError):
         return missing("Independent Harness execution or registered evidence unavailable")
 
 
-def record(session: _Attempt, tree: str, patch: str, report: dict[str, Any]) -> None:
+def review_patch(raw: TaskWorkspace, grant: CodingGrant) -> str:
+    """Use the original workspace patch format and the current authorized paths."""
+    paths = [change["path"] for change in raw.status()]
+    if any(not within(path, grant.read_paths) or not within(path, grant.write_paths)
+           for path in paths):
+        raise DomainError("GROUP_REPAIR_PATCH_SCOPE", "Patch exceeds the original path grant", 403)
+    return "".join(raw.diff(path) for path in paths)
+
+
+def record(session: _Attempt, tree: str, report: dict[str, Any]) -> dict[str, Any]:
     """Fence the final tree and assignment, and commit result plus pending notification."""
     request = session.request
     target = session.mandate.target
     with session.core.engine.transaction() as conn:
         if session.tree() != tree:
             raise DomainError("GROUP_REPAIR_STALE_TREE", "Worker tree changed", 409)
-        session.core.current(conn, session.bearer, request, tree_sha256=tree)
+        mandate, _ = session.core.current(conn, session.bearer, request, tree_sha256=tree)
+        patch = review_patch(session.raw, mandate.grant)
+        if session.tree() != tree:
+            raise DomainError("GROUP_REPAIR_STALE_TREE", "Patch tree changed", 409)
+        if report["status"] in {"verified", "failed"}:
+            scope = current_requirement(session.core, conn, session.mandate)
+            config = session.profile.repair_verifier
+            if (config is None or scope not in config.requirement_sha256s
+                    or report.get("matched_requirement_sha256") != scope):
+                report = unmatched_requirement()
         save_result(conn, project_id=target.project_id, run_id=request.run_id,
                     ticket_id=target.ticket_id, coding_id=request.coding_id,
                     attempt_id=session.journal.attempt_id, epoch=request.epoch, tree=tree,
                     repository=session.mandate.repository.repository, patch=patch, report=report)
         session.journal.finish(tree)
         session.core.engine.source_notifications.plan_coding_result(conn, request.run_id)
+    return report
 
 
 def save_result(conn: Connection, *, project_id: str, run_id: UUID, ticket_id: UUID,

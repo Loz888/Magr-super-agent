@@ -35,6 +35,8 @@ def coding_environment(
     additional_senders=(),
     additional_topics=(),
     native_thread_id=None,
+    allow_group_control=False,
+    body_ttl_seconds=None,
 ):
     env = model_environment(
         engine, task_status=task_status, token_hook=token_hook,
@@ -55,7 +57,11 @@ def coding_environment(
     read_paths = ("src", "tests", "assets") if extra_files else ("src", "tests")
     current = engine.source_policies.read(env.source.cookie, env.source.policy_id)
     raw = current["definition"]
+    if allow_group_control:
+        raw["admission"]["request_kinds"] = ["explicit_request", "follow_up"]
     raw["mode"] = "auto_repair"
+    if body_ttl_seconds is not None:
+        raw["receive"]["body_ttl_seconds"] = body_ttl_seconds
     raw["execution"] = {
         "enabled": True,
         "capabilities": ["read_repository", "edit_files", "run_tests", "model_call"],
@@ -130,7 +136,9 @@ def coding_environment(
     def supplier(request):
         requests.append(request)
         if supplier_hook:
-            return supplier_hook(request)
+            injected_response = supplier_hook(request)
+            if injected_response is not None:
+                return injected_response
         experiment = holder["experiment"]
         with engine.transaction() as c:
             assignment = c.execute(

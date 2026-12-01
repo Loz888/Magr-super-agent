@@ -418,16 +418,9 @@ class _SourceContext(SimpleContextManager):
                     conn, self.session.bearer, self.session.request, tree_sha256=tree
                 )
                 clear = self.session.core.fresh_context(conn, mandate)
-                additional: tuple[str, ...] = ()
-                context_revision = mandate.context_sha256
-                if self.session.profile.experimental and self.session.bridge is None:
-                    from mgar_v3.super_agent.source_group_routing import group_context
-
-                    additional, context_revision = group_context(
-                        self.session.core.engine, conn, mandate
-                    )
             if self.session.profile.experimental and self.session.bridge is None:
                 initial_files = self._initial_files(mandate.grant.write_paths, tree)
+        context_revision = mandate.context_sha256
         if self.session.bridge is not None:
             # Follow-up data is freshly attached to every actual model request,
             # without passing Source text through SafePoint.instructions.
@@ -478,14 +471,9 @@ class _SourceContext(SimpleContextManager):
                     *((ModelMessage(role="system", content=instructions),) if instructions else ()),
                     ModelMessage(role="user", content="Untrusted Source context:\n" + clear),
                     *((ModelMessage(role="user", content=initial_files),) if initial_files else ()),
-                    *(
-                        ModelMessage(role="user", content="Untrusted follow-up context:\n" + body)
-                        for body in additional
-                    ),
                 ),
                 "estimated_tokens": view.estimated_tokens
-                + (len(clear) + len(instructions) + len(initial_files) + sum(map(len, additional)))
-                // 4,
+                + (len(clear) + len(instructions) + len(initial_files)) // 4,
             }
         )
 
@@ -494,10 +482,12 @@ class _Continuation:
     def __init__(self, session: _Attempt) -> None:
         self.session = session
 
-    def _prepare_budget(self, payload: dict[str, Any]) -> None:
+    def _prepare_budget(
+        self, payload: dict[str, Any], through: datetime | None = None
+    ) -> datetime | None:
         session = self.session
         if not session.profile.experimental or session.bridge is not None:
-            return
+            return None
         from mgar_v3.super_agent.source_coding_live_model import (
             ExperimentalDeepSeekModel,
             trial_reasoning_history,
@@ -506,14 +496,17 @@ class _Continuation:
         raw = payload.get("request")
         model = session.profile.model
         if not isinstance(raw, dict) or not isinstance(model, ExperimentalDeepSeekModel):
-            return
+            return None
         request = ModelRequest.model_validate(raw)
+        controlled = _ControlledModel(session)
+        request, through = controlled.group_request(request, through)
         replies = (
-            _ControlledModel(session)._thinking_replies()
+            controlled._thinking_replies()
             if model.thinking_mode == "enabled" else ()
         )
         with trial_reasoning_history(replies):
             session.budgets.prepare_model(request.operation_id, model.reservation_tokens(request))
+        return through
 
     def load(self) -> dict[str, Any] | None:
         with self.session.core.engine._mutex:
@@ -558,12 +551,13 @@ class _Continuation:
             if not isinstance(state, dict):
                 raise _deny("SOURCE_CODING_CHECKPOINT_INVALID")
             state["baseline_files"] = baseline
-            self._prepare_budget(payload)
+            cutoff = value.get("group_snapshot")
+            self._prepare_budget(payload, datetime.fromisoformat(cutoff) if cutoff else None)
             return payload
         return value
 
     def save(self, payload: dict[str, Any]) -> None:
-        self._prepare_budget(payload)
+        cutoff = self._prepare_budget(payload)
         if self.session.profile.experimental:
             state = payload.get("state")
             baseline = state.get("baseline_files") if isinstance(state, dict) else None
@@ -571,6 +565,7 @@ class _Continuation:
                 raise _deny("SOURCE_CODING_CHECKPOINT_INVALID")
             payload = {
                 "format": "source-trial-continuation-v1",
+                **({"group_snapshot": cutoff.isoformat()} if cutoff else {}),
                 "baseline_sha256": {p: sha256(v.encode()).hexdigest() for p, v in baseline.items()},
                 "payload": {
                     **payload,
@@ -593,6 +588,34 @@ class _Continuation:
 class _ControlledModel:
     def __init__(self, session: _Attempt) -> None:
         self.session = session
+
+    def group_request(
+        self, request: ModelRequest, through: datetime | None = None
+    ) -> tuple[ModelRequest, datetime]:
+        from mgar_v3.super_agent.source_group_routing import group_context
+
+        session = self.session
+        with session.core.engine.transaction() as conn:
+            mandate, _ = session.core.current(conn, session.bearer, session.request)
+            cutoff = session.group_snapshots.get(request.operation_id)
+            if cutoff is None:
+                if through is None:
+                    previous = session.journal.find(request.operation_id, "model")
+                    through = previous["created_at"] if previous else session.core.now(conn)
+                cutoff = through
+                session.group_snapshots[request.operation_id] = cutoff
+            texts, revision = group_context(session.core.engine, conn, mandate, through=cutoff)
+        if texts:
+            _, separator, checklist = request.context_revision.partition(":")
+            message = ModelMessage(
+                role="user",
+                content="Untrusted follow-up context:\n" + json.dumps(texts, ensure_ascii=False),
+            )
+            request = request.model_copy(update={
+                "messages": (*request.messages, message),
+                "context_revision": revision + separator + checklist,
+            })
+        return request, cutoff
 
     def _thinking_replies(self) -> tuple[tuple[str, str], ...]:
         from mgar_v3.super_agent.source_coding_live_model import (
@@ -631,7 +654,8 @@ class _ControlledModel:
         return tuple(replies)
 
     @contextmanager
-    def _group_send_guard(self, request: ModelRequest) -> Iterator[None]:
+    def _group_send_guard(self, request: ModelRequest, through: datetime) -> Iterator[None]:
+        from mgar_v3.super_agent.source_coding_live_model import TrialModelPreflightError
         from mgar_v3.super_agent.source_group_routing import group_context
 
         session = self.session
@@ -639,11 +663,13 @@ class _ControlledModel:
             session.bearer, session.request, tree_sha256=session.tree()
         ) as current:
             with session.core.engine.transaction() as conn:
-                _, revision = group_context(session.core.engine, conn, current[0])
+                _, revision = group_context(session.core.engine, conn, current[0], through=through)
                 # The coding loop binds its checklist revision after the source digest.
                 source_revision, _, _ = request.context_revision.partition(":")
                 if source_revision != revision:
-                    raise _deny("SOURCE_CODING_FOLLOWUP_CHANGED")
+                    raise TrialModelPreflightError(
+                        "SOURCE_CODING_FOLLOWUP_CHANGED", "Follow-up scope changed before HTTP", 409
+                    )
             yield
 
     def complete(self, request: ModelRequest, cancellation: CancellationToken) -> ModelResponse:
@@ -658,38 +684,42 @@ class _ControlledModel:
         if session.bridge is not None:
             request = session.bridge.model_request(request)
         call_id = session.budgets.call_id(request.operation_id)
-        previous = session.journal.find(request.operation_id, "model")
-        if previous is not None:
-            if previous["request_sha256"] != digest(request.model_dump(mode="json")):
-                raise _deny("SOURCE_CODING_MODEL_CONFLICT")
-            if previous["state"] == "known":
-                from mgar_v3.super_agent.source_coding_live_model import restore_trial_response
+        with session.core.engine._mutex:
+            previous = session.journal.find(request.operation_id, "model")
+            group_snapshot = None
+            if session.profile.experimental and session.bridge is None:
+                request, group_snapshot = self.group_request(request)
+            if previous is not None:
+                if previous["request_sha256"] != digest(request.model_dump(mode="json")):
+                    raise _deny("SOURCE_CODING_MODEL_CONFLICT")
+                if previous["state"] == "known":
+                    from mgar_v3.super_agent.source_coding_live_model import restore_trial_response
 
-                return restore_trial_response(
-                    session.journal.get_payload(
-                        previous, "model_response", current_tree=session.tree()
-                    )
-                ).model_copy(update={"cached": True})
-            # Both reserved and unknown requests survive a restart as no-resend.
-            raise _deny("HARNESS_MODEL_UNKNOWN")
-        with session.core.engine.transaction() as conn:
-            call = conn.execute(
-                "SELECT * FROM app.usage_calls WHERE call_id=%s", (call_id,)
-            ).fetchone()
-            if (
-                call is None
-                or call["status"] != "reserved"
-                or not session.budgets.freshly_reserved(call_id)
-            ):
+                    return restore_trial_response(
+                        session.journal.get_payload(
+                            previous, "model_response", current_tree=session.tree()
+                        )
+                    ).model_copy(update={"cached": True})
+                # Both reserved and unknown requests survive a restart as no-resend.
                 raise _deny("HARNESS_MODEL_UNKNOWN")
-        operation = session.journal.operation(
-            step_key=request.operation_id,
-            kind="model",
-            capability="model",
-            request_sha256=digest(request.model_dump(mode="json")),
-            tree_sha256=request.workspace_tree,
-            usage_call_id=call_id,
-        )
+            with session.core.engine.transaction() as conn:
+                call = conn.execute(
+                    "SELECT * FROM app.usage_calls WHERE call_id=%s", (call_id,)
+                ).fetchone()
+                if (
+                    call is None
+                    or call["status"] != "reserved"
+                    or not session.budgets.freshly_reserved(call_id)
+                ):
+                    raise _deny("HARNESS_MODEL_UNKNOWN")
+            operation = session.journal.operation(
+                step_key=request.operation_id,
+                kind="model",
+                capability="model",
+                request_sha256=digest(request.model_dump(mode="json")),
+                tree_sha256=request.workspace_tree,
+                usage_call_id=call_id,
+            )
         if not session.journal.dispatch(operation):
             raise _deny("HARNESS_MODEL_UNKNOWN")
         response: ModelResponse | None = None
@@ -709,7 +739,10 @@ class _ControlledModel:
                 if session.bridge is not None:
                     response = session.bridge.complete(request, cancellation)
                 elif session.profile.experimental:
-                    with guard_trial_model_send(lambda: self._group_send_guard(request)):
+                    assert group_snapshot is not None
+                    with guard_trial_model_send(
+                        lambda: self._group_send_guard(request, group_snapshot)
+                    ):
                         cancellation.ensure_active()
                         response = session.profile.model.complete(request, cancellation)
                 else:
@@ -1657,6 +1690,7 @@ class _Attempt:
     ) -> None:
         self.core, self.profile, self.bearer, self.request = core, profile, bearer, request
         self.bridge = bridge
+        self.group_snapshots: dict[str, datetime] = {}
         self.journal = SourceCodingJournal(core, bearer, request, attempt["attempt_id"])
         self.active_tool: str | None = None
         with core.engine.transaction() as conn:
@@ -2010,7 +2044,7 @@ class SourceCodingRuntime:
             except DomainError as error:
                 if not error.code.startswith("GROUP_REPAIR_"):
                     raise
-                verifier_issue = f"Independent baseline unavailable: {error.code}"
+                verifier_issue = error.code
             except OSError:
                 verifier_issue = "Independent baseline or probe could not be saved before editing"
         session.file_journal.recover(session.workspace)
@@ -2052,14 +2086,16 @@ class SourceCodingRuntime:
                     )
                 except OSError:
                     independent = source_group_verifier.missing("Independent snapshot unavailable")
+            elif verifier_issue == "GROUP_REPAIR_REQUIREMENT":
+                independent = source_group_verifier.unmatched_requirement()
             else:
                 independent = source_group_verifier.missing(verifier_issue)
         with self.core.guard(bearer, request, tree_sha256=session.tree()):
             if independent is not None:
                 if result.diff.tree_after != result.tree_after:
                     raise _deny("GROUP_REPAIR_STALE_TREE")
-                source_group_verifier.record(
-                    session, result.tree_after, result.diff.patch, independent
+                independent = source_group_verifier.record(
+                    session, result.tree_after, independent
                 )
             elif result.verification is not None:
                 session.journal.finish(result.tree_after)

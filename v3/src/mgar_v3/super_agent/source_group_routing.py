@@ -13,6 +13,8 @@ from mgar_v3.super_agent.policy_domain import PolicyDefinition, PolicyFacts
 from mgar_v3.super_agent.source_coding_domain import CodingCancelRequest
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from mgar_v3.coordination.engine import Connection, Engine
     from mgar_v3.sources.ingress_domain import ItemMetadata
     from mgar_v3.super_agent.source_coding_domain import CodingMandate
@@ -69,6 +71,12 @@ def is_repair_request(text: str) -> bool:
     return bool(_TRAILING.search(text))
 
 
+def read_only_request(item: ItemMetadata, text: str) -> bool:
+    return bool(_READ_ONLY.match(_MENTION.sub("", text.strip()))) or parse_intent(
+        item, text
+    ).command in {"ask", "investigate"}
+
+
 def group_intent(item: ItemMetadata, text: str) -> tuple[Action, UUID | None]:
     """Called only with approved source metadata and body. Parse original Router commands first."""
     if item.operation == "edit":
@@ -103,7 +111,12 @@ def group_intent(item: ItemMetadata, text: str) -> tuple[Action, UUID | None]:
 
 
 def _target(
-    conn: Connection, source: _Input, repository: str, identifier: UUID | None
+    conn: Connection,
+    source: _Input,
+    repository: str,
+    identifier: UUID | None,
+    *,
+    delegated_control: bool = False,
 ) -> Row | None:
     event = source.item.event
     thread = event.source_thread
@@ -114,22 +127,36 @@ def _target(
     filters = [
         "b.project_id=%s",
         "b.source_instance_id=%s",
-        "b.identity_id=%s",
         "h.repository=%s",
         "i.metadata #>> '{event,source_thread,conversation_id}'=%s",
     ]
     values: list[Any] = [
         source.ref.project_id,
         source.ref.source_instance_id,
-        source.row["identity_id"],
         repository,
         thread.conversation_id,
     ]
+    if delegated_control and identifier:
+        filters.append(
+            "(b.identity_id=%s OR EXISTS (SELECT 1 FROM app.source_role_bindings rb "
+            "JOIN app.source_task_controllers t USING(binding_id,project_id) WHERE rb.active "
+            "AND t.active AND rb.identity_id=%s AND rb.conversation_key=%s "
+            "AND t.ticket_id=b.ticket_id AND t.project_id=b.project_id))"
+        )
+        values.extend(
+            [source.row["identity_id"], source.row["identity_id"], thread.conversation_key]
+        )
+    else:
+        filters.append("b.identity_id=%s")
+        values.append(source.row["identity_id"])
     if identifier:
         filters.append("(b.ticket_id=%s OR b.run_id=%s)")
         values.extend([identifier, identifier])
     if thread.native_thread_id:
-        filters.append("i.metadata #>> '{event,source_thread,native_thread_id}'=%s")
+        filters.append(
+            "coalesce(i.metadata #>> '{event,source_thread,native_thread_id}',"
+            "i.metadata #>> '{event,entity_id}')=%s"
+        )
         values.append(thread.native_thread_id)
     if parent:
         filters.append(
@@ -161,6 +188,15 @@ def _metadata_allowed(
         or event.historical_backfill
         or item.operation not in {"create", "edit"}
         or (not shadow and row["context_only"] and item.operation != "edit")
+    ):
+        return False
+    if (
+        item.operation == "edit"
+        and conn.execute(
+            "SELECT 1 FROM app.sa_fast_path_origins WHERE input_id=%s "
+            "AND (historical OR buffered OR gap OR old)",
+            (row["input_id"],),
+        ).fetchone()
     ):
         return False
     rule = engine.source_policies._current(conn, grant["policy_id"])
@@ -263,13 +299,12 @@ def route_group_input(
         action, identifier = group_intent(source.item, source.text)
         target = None
         reason = "explicit_intent"
-        if action == "clarify" and (
-            _READ_ONLY.match(_MENTION.sub("", source.text.strip()))
-            or parse_intent(source.item, source.text).command in {"ask", "investigate"}
-        ):
+        if action == "clarify" and read_only_request(source.item, source.text):
             reason = "read_only_request"
         if action in {"status", "attach", "cancel"}:
-            target = _target(conn, source, repository, identifier)
+            target = _target(
+                conn, source, repository, identifier, delegated_control=action == "cancel"
+            )
             if target is None:
                 action, reason = "clarify", "target_required"
         if action == "cancel" and target is not None:
@@ -360,7 +395,13 @@ def group_reply_allowed(engine: Engine, conn: Connection, source: _Input) -> boo
         return False
     if route["action"] == "clarify":
         return True
-    target = _target(conn, source, engine.settings.repository.lower(), route["ticket_id"])
+    target = _target(
+        conn,
+        source,
+        engine.settings.repository.lower(),
+        route["ticket_id"],
+        delegated_control=route["action"] == "cancel",
+    )
     return target is not None and target["run_id"] == route["run_id"]
 
 
@@ -390,6 +431,8 @@ def group_context(
     engine: Engine,
     conn: Connection,
     mandate: CodingMandate,
+    *,
+    through: datetime | None = None,
 ) -> tuple[tuple[str, ...], str]:
     """Load bounded follow-ups as untrusted context only with current model-input permission."""
     rows = conn.execute(
@@ -397,8 +440,9 @@ def group_context(
         "app.sa_group_routes g JOIN app.source_ingress_inputs i USING(input_id) "
         "JOIN app.run_events e ON e.run_id=g.run_id AND e.kind='source_group_context_attached' "
         "AND e.safe_payload->>'input_id'=g.input_id::text WHERE g.run_id=%s AND "
-        "g.mode='active' AND g.action='attach' ORDER BY g.created_at DESC,g.input_id LIMIT 8",
-        (mandate.target.run_id,),
+        "g.mode='active' AND g.action='attach' AND g.created_at<=coalesce(%s,clock_timestamp()) "
+        "ORDER BY g.created_at DESC,g.input_id LIMIT 8",
+        (mandate.target.run_id, through),
     ).fetchall()
     texts, refs = [], []
     for row in reversed(rows):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any, Literal
 
 from mgar_v3.domain import DomainError, digest
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
 
 Row = dict[str, Any]
 _MISSING = {
+    "requirement-scope": "与本任务需求匹配的冻结回归",
     "baseline": "基线报告",
     "baseline-red": "原缺陷复现",
     "final": "最终树报告",
@@ -29,7 +31,7 @@ _MISSING = {
 def current_result(conn: Connection, run: Row) -> Row | None:
     # A clean owner drain fences the Worker, not its already-recorded sealed tree.
     # A restarted Worker must instead present the recovery event for this exact epoch.
-    return conn.execute(
+    row = conn.execute(
         "SELECT g.*,b.input_id FROM app.sa_group_repair_results g "
         "JOIN app.sa_coding_bindings b USING(project_id,run_id,coding_id,ticket_id) "
         "JOIN app.sa_coding_attempts a USING(project_id,run_id,coding_id,attempt_id) "
@@ -57,6 +59,16 @@ def current_result(conn: Connection, run: Row) -> Row | None:
         "AND e.safe_payload->>'operation_id' IS NOT NULL)))",
         (run["project_id"], run["run_id"], run["ticket_id"], run["repository"]),
     ).fetchone()
+    if row and row["status"] in {"verified", "failed"}:
+        scope = row["report"].get("matched_requirement_sha256")
+        if not isinstance(scope, str) or not re.fullmatch(r"[a-f0-9]{64}", scope):
+            from mgar_v3.super_agent.source_group_verifier import unmatched_requirement
+
+            # Keep historical CAS links and source tree available for review.
+            # A legacy independent report did not bind the frozen user requirement.
+            return {**row, "status": "incomplete",
+                    "report": {**row["report"], **unmatched_requirement()}}
+    return row
 
 
 def can_review(engine: Engine, conn: Connection, row: Row, source: _Input) -> bool:

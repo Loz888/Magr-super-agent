@@ -1,14 +1,17 @@
+import json
 from uuid import uuid4
 
 import pytest
-from sa06_support import payload, signed
+from sa06_support import SENDER_ID, payload, signed
 from sa22_coding_support import coding_environment
+from test_super_agent_sa04_repair import set_roles
 
+from mgar_v3.sources.identity_domain import ControllerGrant
 from mgar_v3.super_agent.source_group_routing import group_context, route_group_input
 
 
-def incoming(env, text, *, topic=None, parent=None):
-    raw = payload(message_id="om-" + uuid4().hex, body="@_user_1 " + text)
+def incoming(env, text, *, topic=None, parent=None, sender=SENDER_ID):
+    raw = payload(message_id="om-" + uuid4().hex, body="@_user_1 " + text, sender=sender)
     if topic:
         raw["event"]["message"]["thread_id"] = topic
     if parent:
@@ -57,7 +60,7 @@ def test_shadow_replay_group_cases_and_wrong_repository_gate(engine, tmp_path, m
                 ),
             )
         )
-        assert stranger.disposition == "rejected"
+        assert stranger.disposition == "filtered"
         blocked = incoming(env, "请修复导出少一行")
         monkeypatch.setattr(
             engine.source_correlations,
@@ -74,7 +77,7 @@ def test_shadow_replay_group_cases_and_wrong_repository_gate(engine, tmp_path, m
 
 
 def test_group_status_context_and_cancel_recheck(engine, tmp_path):
-    env = coding_environment(engine, tmp_path, task_status=True)
+    env = coding_environment(engine, tmp_path, task_status=True, body_ttl_seconds=600)
     try:
         options = dict(
             source_id=env.source.source_id,
@@ -122,5 +125,63 @@ def test_group_status_context_and_cancel_recheck(engine, tmp_path):
                 == 1
             )
             assert conn.execute("SELECT count(*) AS n FROM app.usage_calls").fetchone()["n"] == 0
+        assert env.experiment.run_one()["run_id"] == admitted["run_id"]
+        assert env.requests
+        for request in env.requests:
+            assert any(
+                "按第二个按钮" in (message.get("content") or "")
+                for message in json.loads(request.content)["messages"]
+            )
+    finally:
+        env.close()
+
+
+def test_explicit_grant_cancels_bound_task_once(engine, tmp_path):
+    other = "Ou_Group-Controller"
+    env = coding_environment(
+        engine, tmp_path, task_status=True, allow_group_control=True, additional_senders=(other,)
+    )
+    try:
+
+        def route(identifier):
+            return route_group_input(
+                engine,
+                env.source.cookie,
+                identifier,
+                source_id=env.source.source_id,
+                repository=engine.settings.repository,
+                base_commit=env.experiment.profile.repository.base_commit,
+                submit=env.experiment.submit,
+                shadow=False,
+            )
+
+        admitted = route(env.input_id)
+        ticket = str(admitted["ticket_id"])
+        assert route(incoming(env, "任务状态 " + ticket, sender=other))["ticket_id"] is None
+        binding = next(
+            b
+            for b in env.source.identities.bindings(env.source.cookie)
+            if b["actor_ref"]["actor_id"] == other
+        )
+        binding = set_roles(
+            env.source, binding, ("requester", "context_provider", "task_controller")
+        )
+        assert route(incoming(env, "取消任务 " + ticket, sender=other))["ticket_id"] is None
+        env.source.identities.grant_controller(
+            env.source.cookie,
+            binding["binding_id"],
+            ControllerGrant(
+                expected_revision=binding["revision"],
+                ticket_id=admitted["ticket_id"],
+                review_ref="explicit-group-control",
+            ),
+        )
+        identifier = incoming(env, "取消任务 " + ticket, sender=other)
+        cancelled = route(identifier)
+        assert cancelled["action"] == "cancel" and cancelled["run_id"] == admitted["run_id"]
+        assert cancelled["action_id"] == route(identifier)["action_id"]
+        with engine.transaction() as conn:
+            assert engine.source_coding.binding(conn, admitted["coding_id"])["state"] == "revoked"
+            assert not conn.execute("SELECT 1 FROM app.usage_calls").fetchone()
     finally:
         env.close()

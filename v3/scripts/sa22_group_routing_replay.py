@@ -10,7 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 from sa22_routing_inputs import DRAFT_SHA256, REPOSITORY, development_inputs, draft_rows
 
 from mgar_v3.sources.ingress_domain import ItemMetadata
-from mgar_v3.super_agent.source_group_routing import group_intent
+from mgar_v3.super_agent.source_group_routing import group_intent, read_only_request
 
 
 def predict(row):
@@ -70,6 +70,8 @@ def predict(row):
         )
     )
     action, identifier = group_intent(item, row["text"])
+    if action == "clarify" and read_only_request(item, row["text"]):
+        return "ask", None, "read_only_request"
     if action in {"status", "attach", "cancel"}:
         targets = [
             t
@@ -95,17 +97,37 @@ def replay():
         action, target, reason = outcomes[row["case_id"]]
         expected = row["expected_action"]
         correct = action == expected and (action != "attach" or target == row["task_ref"])
+        reason_detail = None
+        if expected == "create" and reason == "read_only_request":
+            reason_detail = (
+                "Full router creates an investigation. Group service directs it to "
+                "authorized read-only QA."
+            )
+        elif expected == "observe" and reason == "metadata_gate":
+            reason_detail = (
+                "Ingress retains context. Context-provider-only actor lacks requester "
+                "permission for group routing."
+            )
         cases.append(
             dict(
                 case_id=row["case_id"],
+                source_kind=row["source_kind"],
+                actionable=row["actionable"],
                 predicted=action,
                 expected=expected,
                 predicted_target=target,
                 expected_target=row["task_ref"],
                 reason=reason,
+                difference=reason_detail,
                 outcome="not_run" if action == "not_run" else "match" if correct else "mismatch",
             )
         )
+    feishu = [case for case in cases if case["source_kind"] == "feishu"]
+
+    def accuracy(selected):
+        selected = list(selected)
+        return dict(correct=sum(c["outcome"] == "match" for c in selected), total=len(selected))
+
     return dict(
         schema="sa22-public-group-routing-development-v1",
         dataset_sha256=DRAFT_SHA256,
@@ -120,6 +142,44 @@ def replay():
         independent_holdout="NOT_RUN",
         model_calls=0,
         counts=dict(Counter(c["outcome"] for c in cases)),
+        method=(
+            "Public development draft replay. The original public renderer supplies synthetic "
+            "actor, source and target facts. Pure group_intent runs in process. The fixture's "
+            "target registry and metadata gate are simulated. Signed ingress, database resolution "
+            "and side effects are exercised separately in tests/test_group_routing.py."
+        ),
+        metrics={
+            "all_feishu_original_action_and_target": accuracy(feishu),
+            "development_draft_actionable_exact_action_and_target": accuracy(
+                c for c in feishu if c["actionable"]
+            ),
+            "all_original_feishu_create_recall": accuracy(
+                c for c in feishu if c["expected"] == "create"
+            ),
+            "explicit_repair_create": {
+                **accuracy(c for c in feishu if c["case_id"] in ("D002", "D031")),
+                "selection": (
+                    "D002 and D031 are the explicit code changes among the 30 Feishu create "
+                    "labels. The other 28 ask for read-only work."
+                ),
+            },
+            "creation_precision": accuracy(c for c in feishu if c["predicted"] == "create"),
+            "determinate_follow_up_action_and_target": accuracy(
+                c for c in feishu if c["expected"] == "attach"
+            ),
+            "ambiguous_follow_up": accuracy(c for c in feishu if c["expected"] == "ask"),
+            "ignore": accuracy(c for c in feishu if c["expected"] == "ignore"),
+            "context_only_original_observe": accuracy(
+                c for c in feishu if c["expected"] == "observe"
+            ),
+            "standalone_status_and_cancel": {
+                "labeled_positive_examples": 0,
+                "verification": (
+                    "Controlled PostgreSQL integration covers status, missing targets, "
+                    "denial and authorized cancel."
+                ),
+            },
+        },
         cases=cases,
     )
 

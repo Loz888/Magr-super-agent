@@ -89,7 +89,8 @@ def _describe(
             or item.event.sender != event.sender
             or item.event.source_thread.conversation_key != event.source_thread.conversation_key
             or (event.source_thread.native_thread_id is not None
-                and item.event.source_thread != event.source_thread)
+                and event.source_thread.native_thread_id
+                != (item.event.source_thread.native_thread_id or item.event.entity_id))
         ):
             raise denied()
     if binding["input_id"] not in origins:

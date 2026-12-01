@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 import sa22_coding_support as support
+from sa06_support import payload, signed
 from sa22_group_verifier_support import LOCK, PYTHON, configure_verifier
 
 from mgar_v3.domain import DomainError, digest
@@ -12,8 +13,9 @@ from mgar_v3.super_agent.source_group_verifier import save_result
 
 @pytest.mark.skipif(not (LOCK.is_file() and PYTHON.is_file()),
                     reason="requires built R03 lock and a separate installed Harness")
-@pytest.mark.parametrize("independent", [False, True], ids=["worker-only", "independent"])
-def test_workspace_bound_group_result(engine, tmp_path, monkeypatch, independent):
+@pytest.mark.parametrize("independent,unrelated", [(False, False), (True, False), (True, True)],
+                         ids=["worker-only", "independent", "unrelated-requirement"])
+def test_workspace_bound_group_result(engine, tmp_path, monkeypatch, independent, unrelated):
     configure_verifier(engine, tmp_path, monkeypatch, independent)
     env = support.coding_environment(
         engine, tmp_path, task_status=independent,
@@ -21,7 +23,16 @@ def test_workspace_bound_group_result(engine, tmp_path, monkeypatch, independent
         native_thread_id="Ot_Group" if independent else None,
     )
     try:
-        target = env.experiment.submit(env.input_id)
+        identifier = env.input_id
+        if unrelated:
+            # Same repo, Worker, final patch and existing tests; only the original task differs.
+            message = payload(message_id="Om-Unrelated-" + uuid4().hex,
+                              body="请修复 src/calc.py 中货币金额格式化丢失小数位的问题 @_user_1")
+            message["event"]["message"]["thread_id"] = "Ot_Group"
+            received = env.runtime.receive(signed(env.source, message))
+            assert received.disposition == "accepted"
+            identifier = received.input_ids[0]
+        target = env.experiment.submit(identifier)
         try:
             result = env.experiment.run_one()
         except DomainError as exc:
@@ -33,7 +44,7 @@ def test_workspace_bound_group_result(engine, tmp_path, monkeypatch, independent
             pytest.fail(f"Worker boundary {exc.code}, assignment {assignment}")
 
         assert result["run_id"] == target["run_id"]
-        status = "verified" if independent else "incomplete"
+        status = "verified" if independent and not unrelated else "incomplete"
         assert result["verification"] == status, result.get("independent_evidence")
         with engine.transaction() as conn:
             row = conn.execute("SELECT * FROM app.sa_group_repair_results WHERE run_id=%s",
@@ -41,6 +52,8 @@ def test_workspace_bound_group_result(engine, tmp_path, monkeypatch, independent
         assert row["final_tree_sha256"] == result["tree_after"]
         assert row["status"] == status and row["ticket_id"] == target["ticket_id"]
         assert "return sum(values)" in row["patch"]
+        with open(result["artifact_directory"] + "/patch.diff") as delivery:
+            assert delivery.read() == row["patch"]
         report = row["report"]
         if independent:
             with engine.transaction() as conn:
@@ -50,6 +63,11 @@ def test_workspace_bound_group_result(engine, tmp_path, monkeypatch, independent
                     (target["run_id"],),
                 ).fetchall()
             assert [n["content_class"] for n in notices] == ["coding_admission", "coding_result"]
+            if unrelated:
+                assert report["checks"][0]["requirement_id"] == "requirement-scope"
+                assert "与本任务需求匹配的冻结回归" in notices[1]["payload"]["body"]
+                assert "已验证，待审查" not in notices[1]["payload"]["body"]
+                return
             assert "已验证，待审查" in notices[1]["payload"]["body"]
             assert f"/source/coding/reviews/{target['run_id']}" in notices[1]["payload"]["body"]
             assert report["request"]["final_tree"] == result["tree_after"]

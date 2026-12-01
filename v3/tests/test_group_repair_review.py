@@ -10,7 +10,7 @@ from mgar_v3.super_agent.source_coding_api import register
 from mgar_v3.web_access import SESSION_COOKIE
 
 
-def test_review_serves_only_the_current_authorized_result(engine, tmp_path):
+def stored_result(engine, tmp_path):
     env = setup(engine, tmp_path)
     patch = "+the corrected last row\n"
     report = {"status": "verified", "baseline_ref": digest("baseline")}
@@ -35,6 +35,11 @@ def test_review_serves_only_the_current_authorized_result(engine, tmp_path):
                 digest("request"),
             ),
         )
+    return env, patch, report
+
+
+def test_review_serves_only_the_current_authorized_result(engine, tmp_path):
+    env, patch, report = stored_result(engine, tmp_path)
     app = FastAPI()
     register(app, lambda: engine, lambda: None)
     path = f"/source/coding/reviews/{env.target.run_id}"
@@ -45,6 +50,7 @@ def test_review_serves_only_the_current_authorized_result(engine, tmp_path):
         response = client.get(path)
         assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
         assert response.text.endswith(patch) and report["baseline_ref"] in response.text
+        assert "独立验证 incomplete" in response.text and "requirement-scope" in response.text
         with engine.transaction() as conn:
             conn.execute("UPDATE app.sa_group_repair_results SET execution_epoch=execution_epoch+1")
         assert client.get(path).status_code == 404
@@ -212,3 +218,60 @@ def test_tls_gateway_forwards_review_login_only_to_the_exact_read_route(tmp_path
                 assert (
                     browser.get(path, headers={"Authorization": "Bearer fake"}).status_code == 401
                 )
+
+
+def test_feishu_user_navigation_can_challenge_and_read_while_embedded_requests_are_denied(
+    engine, tmp_path, monkeypatch
+):
+    import hashlib
+    import json
+    import secrets
+    from datetime import UTC, datetime, timedelta
+
+    env, patch, _ = stored_result(engine, tmp_path)
+    origin = "https://reviews.example.org"
+    password = secrets.token_urlsafe(32)
+    identity = str(env.mandate.origin.identity_id)
+    acl = tmp_path / "reviewers.json"
+    acl.write_text(
+        json.dumps(
+            {
+                "schema_version": "sa22-review-readers-v1",
+                "readers": [
+                    {
+                        "identity_id": identity,
+                        "source_instance_id": str(env.mandate.origin.input.source_instance_id),
+                        "project_id": engine.settings.project_id,
+                        "repository": engine.settings.repository,
+                        "token_sha256": hashlib.sha256(password.encode()).hexdigest(),
+                        "valid_until": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                    }
+                ],
+            }
+        )
+    )
+    acl.chmod(0o600)
+    monkeypatch.setattr(engine.settings, "group_review_readers_file", acl)
+    monkeypatch.setattr(engine.settings, "web_public_origin", origin)
+    app = FastAPI()
+    register(app, lambda: engine, lambda: None)
+    path = f"/source/coding/reviews/{env.target.run_id}"
+    click = {
+        "Sec-Fetch-Site": "cross-site",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-User": "?1",
+    }
+    with TestClient(app, base_url=origin) as browser:
+        prompt = browser.get(path, headers=click)
+        assert prompt.status_code == 401 and prompt.headers["www-authenticate"].startswith("Basic ")
+        authenticated = browser.get(path, headers=click, auth=(identity, password))
+        assert authenticated.status_code == 200 and authenticated.text.endswith(patch)
+        for change in (
+            {"Sec-Fetch-Dest": "iframe"},
+            {"Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "script"},
+            {"Sec-Fetch-User": "?0"},
+        ):
+            embedded = browser.get(path, headers={**click, **change}, auth=(identity, password))
+            assert embedded.status_code == 401 and patch not in embedded.text
+            assert "www-authenticate" not in embedded.headers
