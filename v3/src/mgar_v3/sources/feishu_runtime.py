@@ -50,6 +50,7 @@ class FeishuRuntime:
         self.secrets, self.activation = secrets, activation
         self.proof, self.checkpoint = SocketProof(), checkpoint
         self._lost_at: datetime | None = None
+        self._observed_socket = False
         from mgar_v3.sources.feishu_broker import FeishuReadBroker
 
         self.broker: FeishuReadBroker = FeishuReadBroker(self, transport=transport)
@@ -162,53 +163,52 @@ class FeishuRuntime:
         return self.activation.mode if self.activation is not None else "controlled"
 
     def socket_connected(self) -> str:
-        with self.sources.engine._mutex:
+        with self.sources.engine.transaction() as conn:
             self.current("socket")
+            now = datetime.now(UTC)
+            lost_at = self._lost_at
+            if not self._observed_socket and lost_at is None:
+                # The process may have died without socket_lost(). Preserve the
+                # interval since the last durable observation of this installation.
+                previous = conn.execute(
+                    "SELECT connection,gap_started_at,observed_at FROM app.feishu_source_health "
+                    "WHERE source_instance_id=%s AND config_revision=%s AND mode=%s",
+                    (self.source_id, self.revision, self._mode()),
+                ).fetchone()
+                if previous and previous["connection"] in {"online", "offline"}:
+                    lost_at = previous["gap_started_at"] or previous["observed_at"]
             epoch = self.proof.connected()
-            self.sources.observe_health(
-                self.source_id,
-                self.revision,
-                self._mode(),
-                connection="online",
-                permissions="unknown",
-                code="FEISHU_CONNECTED",
-                gap_start=self._lost_at,
-            )
-            if self._lost_at is not None:
-                # A new connection ends an observed outage; it does not establish replay.
-                self.sources.engine.source_ingress.gap(
-                    self.source_id,
-                    GapDeclaration(
-                        stream_id="feishu-socket",
-                        epoch=epoch,
-                        reason="no_replay",
-                        started_at=self._lost_at,
-                        ended_at=datetime.now(UTC),
-                    ),
+            try:
+                if lost_at is not None:
+                    self.sources.engine.source_ingress.record_gap(
+                        conn, self.source_id,
+                        GapDeclaration(stream_id="feishu-socket", epoch=epoch, reason="no_replay",
+                                       started_at=min(lost_at, now), ended_at=now),
+                    )
+                self.sources.observe_health(
+                    self.source_id, self.revision, self._mode(), connection="online",
+                    permissions="unknown", code="FEISHU_CONNECTED",
                 )
-            return epoch
+            except BaseException:
+                self.proof.disconnected()
+                raise
+        self._lost_at = None
+        self._observed_socket = True
+        return epoch
 
     def socket_lost(self, code: str = "FEISHU_DISCONNECTED") -> None:
-        with self.sources.engine._mutex:
-            self.proof.disconnected()
-            self._lost_at = datetime.now(UTC)
+        self.proof.disconnected()
+        with self.sources.engine.transaction() as conn:
+            if self._lost_at is None:
+                self._lost_at = datetime.now(UTC)
             self.sources.observe_health(
-                self.source_id,
-                self.revision,
-                self._mode(),
-                connection="offline",
-                permissions="unknown",
-                code=code,
-                gap_start=self._lost_at,
+                self.source_id, self.revision, self._mode(), connection="offline",
+                permissions="unknown", code=code, gap_start=self._lost_at,
             )
-            self.sources.engine.source_ingress.gap(
-                self.source_id,
-                GapDeclaration(
-                    stream_id="feishu-socket",
-                    epoch="disconnected",
-                    reason="disconnect",
-                    started_at=self._lost_at,
-                ),
+            self.sources.engine.source_ingress.record_gap(
+                conn, self.source_id,
+                GapDeclaration(stream_id="feishu-socket", epoch=self._lost_at.isoformat(),
+                               reason="disconnect", started_at=self._lost_at),
             )
 
     def socket_reconnected(self) -> str:

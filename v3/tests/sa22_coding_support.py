@@ -27,12 +27,19 @@ def coding_environment(
     *,
     extra_files=None,
     supplier_hook=None,
+    edit_for_input=None,
     task_status=False,
     token_hook=None,
     write_paths=("src",),
     thinking_mode="disabled",
+    additional_senders=(),
+    additional_topics=(),
+    native_thread_id=None,
 ):
-    env = model_environment(engine, task_status=task_status, token_hook=token_hook)
+    env = model_environment(
+        engine, task_status=task_status, token_hook=token_hook,
+        additional_senders=additional_senders, additional_topics=additional_topics,
+    )
     source = tmp_path / "original-source"
     source.mkdir()
     files = {**FILES, **(extra_files or {})}
@@ -110,15 +117,13 @@ def coding_environment(
         ),
         transport=httpx.MockTransport(env.source.handler),
     )
-    incoming = runtime.receive(
-        signed(
-            env.source,
-            payload(
-                message_id="Om_Code-" + uuid4().hex,
-                body="请修复 src/calc.py 中 total 的计算错误，保持测试不变 @_user_1",
-            ),
-        )
+    initial_message = payload(
+        message_id="Om_Code-" + uuid4().hex,
+        body="请修复 src/calc.py 中 total 的计算错误，保持测试不变 @_user_1",
     )
+    if native_thread_id is not None:
+        initial_message["event"]["message"]["thread_id"] = native_thread_id
+    incoming = runtime.receive(signed(env.source, initial_message))
     assert incoming.disposition == "accepted"
     holder, requests = {}, []
 
@@ -129,13 +134,15 @@ def coding_environment(
         experiment = holder["experiment"]
         with engine.transaction() as c:
             assignment = c.execute(
-                "SELECT assignment_id FROM app.sa_scheduler_assignments WHERE state='active'"
+                "SELECT a.assignment_id,b.input_id FROM app.sa_scheduler_assignments a "
+                "JOIN app.sa_coding_bindings b USING(run_id) WHERE a.state='active'"
             ).fetchone()
         workspace = experiment.registry.open_task_workspace(
             experiment.runtime_profile.driver.registration, str(assignment["assignment_id"])
         )
         snapshot = workspace.snapshot()
         if workspace.read("src/calc.py") == BAD:
+            replacement = edit_for_input(assignment["input_id"]) if edit_for_input else GOOD
             calls = [
                 {
                     "id": "actual-file-edit",
@@ -151,7 +158,7 @@ def coding_environment(
                                         "expected_sha256": __import__("hashlib")
                                         .sha256(BAD.encode())
                                         .hexdigest(),
-                                        "content": GOOD,
+                                        "content": replacement,
                                     }
                                 ],
                             }
@@ -198,6 +205,7 @@ def coding_environment(
         env.source.cookie,
         source_id=env.source.source_id,
         actor_id=SENDER_ID,
+        additional_actor_ids=additional_senders,
         source_root=source,
         root=root,
         upstream_commit=commit,

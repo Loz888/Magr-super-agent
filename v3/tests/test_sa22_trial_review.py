@@ -15,6 +15,7 @@ def test_review_opens_exact_trial_artifact_and_fences_expired_source(engine, tmp
     env = coding_environment(engine, tmp_path)
     try:
         env.experiment(env.input_id)
+        env.experiment.run_one()
         with engine.transaction() as conn:
             binding = conn.execute("SELECT run_id FROM app.sa_coding_bindings").fetchone()
             run = binding["run_id"]

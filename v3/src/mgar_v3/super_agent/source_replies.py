@@ -39,7 +39,7 @@ def eligible(source: _Input) -> bool:
 
 
 def matches_reply_origin(engine: Engine, conn: Connection, run: Row, source: _Input) -> bool:
-    if run["graph_version"] != GRAPH or run["status"] != "waiting_input" or not eligible(source):
+    if run["graph_version"] != GRAPH or run["status"] != "waiting_input":
         return False
     row = conn.execute(
         "SELECT scope,policy_version,execution_mode FROM app.mandates WHERE mandate_id=%s",
@@ -48,6 +48,13 @@ def matches_reply_origin(engine: Engine, conn: Connection, run: Row, source: _In
     if row is None or row["policy_version"] != GRAPH:
         return False
     scope = row["scope"]
+    if "group_response" in scope:
+        from mgar_v3.super_agent.source_group_routing import group_reply_allowed
+
+        if not group_reply_allowed(engine, conn, source):
+            return False
+    elif not eligible(source):
+        return False
     roles, _ = engine.source_policies._roles(
         conn, source.item.event.sender, source.item.event.source_thread, None
     )
@@ -66,8 +73,6 @@ def matches_reply_origin(engine: Engine, conn: Connection, run: Row, source: _In
 def reply_facts(
     engine: Engine, conn: Connection, run: Row, kind: ContentClass
 ) -> NotificationFacts:
-    if kind != "verified_result":
-        raise denied("RECEIPT_REPLY_ONLY")
     row = conn.execute(
         "SELECT scope FROM app.mandates WHERE mandate_id=%s", (run["mandate_id"],)
     ).fetchone()
@@ -76,6 +81,9 @@ def reply_facts(
     source = engine.source_correlations._input(conn, UUID(row["scope"]["source_input"]["input_id"]))
     if not matches_reply_origin(engine, conn, run, source):
         raise denied("REPLY_ORIGIN_CHANGED")
+    group_body = row["scope"].get("group_response")
+    if kind != ("necessary_question" if group_body is not None else "verified_result"):
+        raise denied("RECEIPT_REPLY_ONLY")
     return NotificationFacts(
         run_id=run["run_id"],
         ticket_id=run["ticket_id"],
@@ -85,12 +93,16 @@ def reply_facts(
         state=run["status"],
         content_class=kind,
         cause_sha256=digest([GRAPH, source.ref.model_dump(mode="json"), run["execution_epoch"]]),
-        verified=True,
-        source_receipt=True,
+        verified=group_body is None,
+        source_receipt=group_body is None,
+        needs_input=group_body is not None,
+        group_reply=group_body,
     )
 
 
-def queue_reply(engine: Engine, cookie: str, input_id: UUID) -> Row:
+def queue_reply(
+    engine: Engine, cookie: str, input_id: UUID, *, group_response: bool = False
+) -> Row:
     """Explicit server operation under Owner and current notification policy.
 
     The small original Run is marked as a receipt workflow, never a coding Task
@@ -102,11 +114,19 @@ def queue_reply(engine: Engine, cookie: str, input_id: UUID) -> Row:
         source = engine.source_correlations._input(conn, input_id)
         config, settings = core._config(conn, source.ref.source_instance_id)
         _, _, profile = core._policy(conn, settings, source.ref.source_instance_id, owner)
-        if not eligible(source) or source.item.event.occurred_at < settings.valid_from:
+        group_body = None
+        if group_response:
+            from mgar_v3.super_agent.source_group_routing import group_reply_text
+
+            group_body = group_reply_text(engine, conn, cookie, source)
+        if (
+            not group_response and not eligible(source)
+        ) or source.item.event.occurred_at < settings.valid_from:
             raise denied("RECEIPT_REPLY_SCOPE")
-        if source.item.event.source_thread != settings.destination.thread:
+        if settings.destination_for(source.item.event.source_thread) is None:
             raise denied("SOURCE_OR_DESTINATION_CHANGED")
-        key = "source-receipt:" + digest([str(source.ref.source_instance_id), str(input_id)])
+        prefix = "source-group-response:" if group_response else "source-receipt:"
+        key = prefix + digest([str(source.ref.source_instance_id), str(input_id)])
         previous = conn.execute(
             "SELECT r.run_id FROM app.threads t JOIN app.tickets k USING(thread_id) "
             "JOIN app.runs r USING(ticket_id) WHERE t.project_id=%s AND t.external_key=%s",
@@ -124,6 +144,8 @@ def queue_reply(engine: Engine, cookie: str, input_id: UUID) -> Row:
                 "signed_by": str(owner),
                 "valid_until": min(source.expires, settings.valid_until).isoformat(),
             }
+            if group_body is not None:
+                scope["group_response"] = group_body
             conn.execute(
                 "INSERT INTO app.threads(thread_id,project_id,repository,external_key,revision) "
                 "VALUES(%s,%s,%s,%s,1)",
@@ -163,7 +185,9 @@ def queue_reply(engine: Engine, cookie: str, input_id: UUID) -> Row:
         result = core.plan(
             cookie,
             NotificationPlanRequest(
-                run_id=run_id, source_input=source.ref, content_class="verified_result"
+                run_id=run_id,
+                source_input=source.ref,
+                content_class="necessary_question" if group_response else "verified_result",
             ),
         )
         conn.execute(

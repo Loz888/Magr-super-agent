@@ -339,7 +339,7 @@ class SourceConversations:
         if (
             source.ref.source_instance_id != self.profile.source_id
             or not matches_conversation_origin(self.engine, conn, run, source)
-            or source.item.event.source_thread != settings.destination.thread
+            or settings.destination_for(source.item.event.source_thread) is None
             or source.item.event.occurred_at < settings.valid_from
         ):
             raise denied("SOURCE")
@@ -712,6 +712,32 @@ class SourceConversations:
         with self.engine._mutex:
             if self.engine.connection.info.transaction_status != TransactionStatus.IDLE:
                 raise denied("OUTER_TRANSACTION")
+        # An enabled group-coding port owns the admission receipt and its original Run.
+        # The older model-only conversation profile keeps its existing delivery contract.
+        from mgar_v3.super_agent.source_case_experiments import SourceCaseExperiments
+        from mgar_v3.super_agent.source_coding_experiment import SourceCodingExperiment
+        from mgar_v3.super_agent.source_group_routing import _metadata_allowed, group_intent
+
+        if isinstance(self.coding, (SourceCaseExperiments, SourceCodingExperiment)):
+            with self.engine.transaction() as conn:
+                _, settings = self.engine.source_notifications._config(conn, self.profile.source_id)
+                if 'coding_admission' in settings.content_classes:
+                    row = conn.execute(
+                        "SELECT * FROM app.source_ingress_inputs WHERE project_id=%s "
+                        "AND source_instance_id=%s AND input_id=%s",
+                        (self.profile.project_id, self.profile.source_id, input_id),
+                    ).fetchone()
+                    if row is None or not _metadata_allowed(
+                        self.engine, conn, row, self.profile.repository,
+                        self.profile.repository_base_sha, False,
+                    ):
+                        raise denied("SOURCE")
+                    source = self.engine.source_correlations._input(conn, input_id)
+                    if (group_intent(source.item, source.text)[0] == 'create'
+                            or self._registered_coding(input_id, source.text)):
+                        if isinstance(self.coding, SourceCaseExperiments):
+                            return self.coding.admit(input_id)
+                        return self.coding.submit(input_id)
         self.permit.validate()
         run = self._prepare(input_id)
         with self.engine.transaction() as conn:

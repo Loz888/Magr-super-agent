@@ -78,10 +78,12 @@ class SchedulerRuntimeProfile:
     review_ref: str
     provider_generation: str = RUNTIME_VERSION
     execution_mode: Literal["fixture", "live"] = "fixture"
+    additional_actors: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if (
             not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", self.actor)
+            or any(not re.fullmatch(r"sa_[a-f0-9]{32}", actor) for actor in self.additional_actors)
             or self.repository != self.repository.lower()
             or self.grant.actor != self.actor
             or self.grant.repository.lower() != self.repository
@@ -112,7 +114,12 @@ class SchedulerRuntimeProfile:
         }
         if self.execution_mode == "live":
             values["execution_mode"] = self.execution_mode
+        if self.additional_actors:
+            values["additional_actors"] = self.additional_actors
         return digest(values)
+
+    def permits_actor(self, actor: object) -> bool:
+        return actor == self.actor or actor in self.additional_actors
 
 
 @dataclass(frozen=True, repr=False)
@@ -215,7 +222,7 @@ class H03SchedulerResourceDriver:
             context.cleanup_only
             or facts.get("execution_authorized") is not True
             or facts.get("execution_mode") != self.profile.execution_mode
-            or facts.get("actor") != self.profile.actor
+            or not self.profile.permits_actor(facts.get("actor"))
             or str(facts.get("repository", "")).lower() != self.profile.repository
             or facts.get("target_sha256") != context.target_sha256
             or facts.get("workspace_sha256") != context.workspace_sha256
@@ -564,7 +571,7 @@ class H03SchedulerResourceDriver:
         writable = bool(self.profile.grant.write_paths)
         return issue_lease(
             mode="modify_test" if writable else "investigate",
-            actor=self.profile.actor,
+            actor=facts["actor"],
             workspace_id=str(context.workspace_id),
             repository=self.profile.repository,
             execution_epoch=context.epoch,
@@ -574,7 +581,7 @@ class H03SchedulerResourceDriver:
             timeout_seconds=min(600, self.profile.grant.max_seconds),
             memory_mb=context.resources.memory_mib,
             cpus=context.resources.cpu_millis / 1000,
-            approved_by=self.profile.actor if writable else "",
+            approved_by=facts["actor"] if writable else "",
             approval_ref=self.profile.review_ref if writable else "",
             ttl_seconds=seconds,
         )
@@ -834,6 +841,7 @@ class H03SchedulerResourceDriver:
                     )
                     grant = self.profile.grant.model_copy(
                         update={
+                            "actor": facts["actor"],
                             "workspace_id": str(context.workspace_id),
                         }
                     )

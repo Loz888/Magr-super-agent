@@ -22,8 +22,8 @@ from mgar_v3.super_agent.source_notification_ports import NotificationProfile
 from mgar_v3.super_agent.source_notification_transport import NotificationTransport
 
 
-def compose(engine, *, hook=None, outcome="accepted"):
-    env = setup(engine)
+def compose(engine, *, hook=None, outcome="accepted", additional_senders=(), additional_topics=()):
+    env = setup(engine, additional_senders=additional_senders)
     registry = SourceRegistry(engine)
     old = registry.get_instance(env.source_id)
     caps = ChannelCapabilities(
@@ -48,6 +48,13 @@ def compose(engine, *, hook=None, outcome="accepted"):
         target="feishu:reply:" + CHAT_ID,
         visibility="private",
     )
+    more = tuple(
+        destination.model_copy(update={
+            "thread": destination.thread.model_copy(update={"native_thread_id": topic}),
+            "target": destination.target + ":" + topic,
+        })
+        for topic in additional_topics
+    )
     raw = env.policy.model_dump(mode="json")
     raw.update(
         mode="auto_investigate",
@@ -58,7 +65,7 @@ def compose(engine, *, hook=None, outcome="accepted"):
     raw["selector"]["source_revision"] = env.instance.revision
     raw["notification"] = {
         "enabled": True,
-        "destinations": [destination.model_dump(mode="json")],
+        "destinations": [d.model_dump(mode="json") for d in (destination, *more)],
         "content_classes": ["verified_result"],
         "data_classes": ["public_summary"],
         "max_bytes": 512,
@@ -139,6 +146,7 @@ def compose(engine, *, hook=None, outcome="accepted"):
         policy_sha256=saved["definition_sha256"],
         profile_sha256=profile.profile_sha256,
         destination=destination,
+        additional_destinations=more,
         content_classes=("verified_result",),
         cooldown_seconds=1,
         aggregation_seconds=0,

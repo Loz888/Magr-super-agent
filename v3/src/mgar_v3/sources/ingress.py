@@ -1202,6 +1202,15 @@ class SourceIngress:
                     and item.operation == "create"
                     and not grant["context_only"]
                 )
+                in_offline_window = False
+                if gap and explicit_live_socket:
+                    in_offline_window = conn.execute(
+                        "SELECT 1 FROM app.source_ingress_gaps WHERE source_instance_id=%s "
+                        "AND stream_key=%s AND declaration->>'reason'='no_replay' "
+                        "AND %s BETWEEN (declaration->>'started_at')::timestamptz "
+                        "AND (declaration->>'ended_at')::timestamptz LIMIT 1",
+                        (instance_id, stream_key(instance, "feishu-socket"), event.occurred_at),
+                    ).fetchone() is not None
                 context = (
                     historical
                     or grant["context_only"]
@@ -1211,7 +1220,7 @@ class SourceIngress:
                     # A missing interval remains an unresolved gap. A new explicit
                     # requester message on the current authenticated socket is its
                     # own authority; it does not claim the interval was replayed.
-                    or (gap and not explicit_live_socket)
+                    or (gap and (not explicit_live_socket or in_offline_window))
                     or grant["mode"] in {"disabled", "shadow"}
                 )
                 identifier = self._insert_item(
@@ -1460,16 +1469,21 @@ class SourceIngress:
 
     def gap(self, instance_id: UUID, declaration: GapDeclaration) -> UUID:
         with self.root_transaction() as conn:
-            instance = self.identities.registry._instance(conn, instance_id)
-            identifier = record_gap(conn, instance, declaration)
-            self._audit(
-                conn,
-                instance_id,
-                "ingress_gap_observed",
-                gap_id=str(identifier),
-                reason_code=declaration.reason,
-            )
-            return identifier
+            return self.record_gap(conn, instance_id, declaration)
+
+    def record_gap(
+        self, conn: Connection, instance_id: UUID, declaration: GapDeclaration
+    ) -> UUID:
+        instance = self.identities.registry._instance(conn, instance_id)
+        identifier = record_gap(conn, instance, declaration)
+        self._audit(
+            conn,
+            instance_id,
+            "ingress_gap_observed",
+            gap_id=str(identifier),
+            reason_code=declaration.reason,
+        )
+        return identifier
 
     def reset_cursor(
         self, cookie: str, instance_id: UUID, stream_id: str, request: CursorReset

@@ -6,6 +6,7 @@ routes are unavailable on the public listener, including normalized aliases.
 
 import argparse
 import posixpath
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -139,6 +140,19 @@ def create_gateway(configuration: GatewayConfiguration) -> FastAPI:
             and not k.lower().startswith(("x-mgar-", "x-forwarded-"))
         ]
         headers.append(("Host", authority))
+        if (request.method == "GET" and not request.scope["query_string"]
+                and re.fullmatch(
+                    r"/source/coding/reviews/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", path
+                )):
+            # Only this read-only route consumes a browser's own Basic credential.
+            # The original client cannot supply our internal transport marker.
+            headers.append(("X-MGAR-Review-TLS", "1"))
+            values = request.headers.getlist("authorization")
+            if values:
+                if (len(values) != 1 or len(values[0]) > 262 or
+                        not values[0].lower().startswith("basic ") or "authorization" in extra_hop):
+                    return reject(401)
+                headers.append(("Authorization", values[0]))
         target = path + (
             "?" + request.scope["query_string"].decode("ascii")
             if request.scope["query_string"]

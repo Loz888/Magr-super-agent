@@ -1,0 +1,7 @@
+{
+  "mode": "shadow",
+  "intake_enabled": true,
+  "worker_enabled": false,
+  "dispatcher_enabled": false,
+  "source": null
+}

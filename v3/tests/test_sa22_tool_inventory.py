@@ -57,6 +57,7 @@ def test_live_tool_schema_uses_existing_scoped_paths_and_keeps_shape_only_diagno
     env = coding_environment(engine, tmp_path, supplier_hook=supplier)
     try:
         env.experiment(env.input_id)
+        env.experiment.run_one()
         result = json.loads(next(env.experiment.artifacts.glob("*/result.json")).read_text())
         assert result["tree_before"] != result["tree_after"]
         assert result["verification"] == "incomplete"

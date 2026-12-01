@@ -16,10 +16,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from lark_oapi import EventDispatcherHandler, LogLevel
+from lark_oapi.core.const import FEISHU_DOMAIN, USER_AGENT
 from lark_oapi.ws import Client
+from lark_oapi.ws import client as sdk_client
+from lark_oapi.ws.const import GEN_ENDPOINT_URI, INTERNAL_ERROR, SYSTEM_BUSY
 from lark_oapi.ws.enum import FrameType, MessageType
-from lark_oapi.ws.model import ClientConfig
+from lark_oapi.ws.exception import ClientException
+from lark_oapi.ws.model import ClientConfig, EndpointResp
 from lark_oapi.ws.pb.pbbp2_pb2 import Frame
 
 from mgar_v3.domain import DomainError
@@ -86,6 +91,9 @@ class FeishuSocketClient(Client):  # type: ignore[misc]  # Pinned SDK has no typ
         self._pending = 0
         self._active: _Dispatch | None = None
         self._intake_lock = asyncio.Lock()
+        self._opening = asyncio.Lock()
+        self._endpoint: str | None = None
+        self._managed_loss: asyncio.Event | None = None
         self.last_error: str | None = None
         sdk_facts()
         handler = (EventDispatcherHandler.builder("", "")
@@ -96,7 +104,9 @@ class FeishuSocketClient(Client):  # type: ignore[misc]  # Pinned SDK has no typ
         settings = runtime.sources.current(runtime.source_id)[1]
         super().__init__(settings.app_id, runtime.secrets.app_secret,
                          log_level=LogLevel.ERROR, event_handler=handler,
-                         auto_reconnect=False)
+                         auto_reconnect=(runtime.activation is not None
+                                         and runtime.activation.mode == "live"
+                                         and live_gate is not None))
         # The upstream unbounded cache has an otherwise idle cron task. We use
         # our own bounded, epoch-local fragment map, not that cache.
         self._cache._cron.cancel()
@@ -120,22 +130,112 @@ class FeishuSocketClient(Client):  # type: ignore[misc]  # Pinned SDK has no typ
         self._require_live()
         super().start()
 
+    async def serve_live(self) -> None:
+        """Own the SDK connection and heartbeat for the lifetime of an async service."""
+        self._require_live()
+        loop = asyncio.get_running_loop()
+        if self._managed_loss is not None or self._conn is not None:
+            raise DomainError("FEISHU_SOCKET_STATE", "Socket is already served", 409)
+        if sdk_client.loop is not loop and sdk_client.loop.is_running():
+            raise DomainError("FEISHU_SOCKET_LOOP", "SDK is active on another event loop", 409)
+        # v1.7.5 captures a loop at import time and schedules its receiver on it.
+        # One Engine process owns this installation, including all supervised SDK tasks.
+        sdk_client.loop = loop
+        lost = self._managed_loss = asyncio.Event()
+        ping = loop.create_task(self._ping_loop())
+        try:
+            try:
+                await self._connect()
+            except (DomainError, ClientException):
+                raise
+            except Exception:
+                await self._disconnect()
+                await self._reconnect()
+            while True:
+                self._require_live()
+                try:
+                    await asyncio.wait_for(lost.wait(), timeout=15)
+                except TimeoutError:
+                    continue
+                lost.clear()
+                await self._reconnect()
+        finally:
+            ping.cancel()
+            await asyncio.gather(ping, return_exceptions=True)
+            try:
+                await self._disconnect()
+            finally:
+                self._managed_loss = None
+
     def _get_conn_url(self) -> str:
         self._require_live()
-        return str(super()._get_conn_url())
+        if not self._endpoint:
+            raise DomainError("FEISHU_SOCKET_STATE", "Missing authorized endpoint", 409)
+        return self._endpoint
+
+    async def _discover_endpoint(self) -> str:
+        # The pinned SDK's synchronous discovery POST has no timeout and runs on
+        # the Controller's main event loop. Keep its wire format and response model.
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+            response = await client.post(
+                FEISHU_DOMAIN + GEN_ENDPOINT_URI,
+                headers={USER_AGENT: self._user_agent, "locale": "zh"},
+                json={"AppID": self._app_id, "AppSecret": self._app_secret},
+            )
+        if response.status_code in {401, 403}:
+            raise ClientException(response.status_code, "Endpoint authorization denied")
+        response.raise_for_status()
+        message = EndpointResp(response.json())
+        if message.code in {SYSTEM_BUSY, INTERNAL_ERROR}:
+            raise ConnectionError("Endpoint temporarily unavailable")
+        if message.code != 0:
+            raise ClientException(message.code, "Endpoint authorization denied")
+        if message.data is None or not isinstance(message.data.URL, str) or not (
+            message.data.URL.startswith("wss://")
+        ):
+            raise DomainError("FEISHU_SDK_ENDPOINT", "Missing secure socket endpoint", 503)
+        if message.data.ClientConfig is not None:
+            self._configure(message.data.ClientConfig)
+        return message.data.URL
 
     async def _connect(self) -> None:
-        self._require_live()
-        if self._conn is not None:
-            return
-        await super()._connect()
-        self._epoch = self.runtime.socket_connected()
+        async with self._opening:
+            self._require_live()
+            if self._conn is not None:
+                return
+            try:
+                async with asyncio.timeout(25):
+                    self._endpoint = await self._discover_endpoint()
+                    await super()._connect()
+                self._require_live()
+                self._epoch = self.runtime.socket_connected()
+            except BaseException:
+                # Never leave a fenced or cancelled handshake usable by a queued receiver.
+                if self._conn is not None:
+                    await super()._disconnect()
+                raise
+            finally:
+                self._endpoint = None
 
     async def _reconnect(self) -> None:
         self._require_live()
-        # Server-provided configuration cannot request infinite retry.
-        self._reconnect_count = min(max(int(self._reconnect_count), 0), 3)
-        await super()._reconnect()
+        # The pinned SDK's default retry is constant-delay and treats a local
+        # permission fence as a network error. Check authority after each wait.
+        for attempt in range(min(3, max(0, self._reconnect_count))):
+            await asyncio.sleep(min(120, self._reconnect_interval * 2**attempt))
+            self._require_live()
+            try:
+                await self._connect()
+            except (DomainError, ClientException):
+                self.last_error = "FEISHU_RECONNECT_DENIED"
+                raise
+            except Exception:
+                continue
+            self.last_error = None
+            self._fire_on_reconnected()
+            return
+        self.last_error = "FEISHU_RECONNECT_EXHAUSTED"
+        raise DomainError(self.last_error, "Feishu reconnect attempts exhausted", 503)
 
     def connect_controlled(self, socket: Any) -> str:
         """Attach a fake transport from explicit server composition, never HTTP."""
@@ -172,14 +272,28 @@ class FeishuSocketClient(Client):  # type: ignore[misc]  # Pinned SDK has no typ
             while connection is not None and connection is self._conn and epoch == self._epoch:
                 raw = await connection.recv()
                 await self.feed_frame(raw, epoch=epoch)
-        except Exception:
-            # A late failure from an older recv loop must not disconnect a
-            # newer authenticated session installed while that recv awaited.
-            if connection is self._conn and epoch == self._epoch:
+        except Exception as error:
+            # A late failure from an older recv loop cannot disconnect or
+            # reconnect over a newer authenticated session.
+            expired = (isinstance(error, DomainError) and error.code == "FEISHU_FRAGMENT_EXPIRED"
+                       and self._conn is None and self.last_error == error.code)
+            if not expired and (connection is not self._conn or epoch != self._epoch):
+                return
+            if not expired:
                 self.last_error = "FEISHU_SOCKET_LOST"
                 await self._disconnect()
-                if self._auto_reconnect:
-                    await self._reconnect()
+        else:
+            if self.last_error != "FEISHU_FRAGMENT_EXPIRED" or self._conn is not None:
+                return
+        if self._managed_loss is not None:
+            self._managed_loss.set()
+        elif self._auto_reconnect:
+            try:
+                await self._reconnect()
+            except (DomainError, ClientException) as error:
+                self.last_error = (error.code if isinstance(error, DomainError)
+                                   else "FEISHU_RECONNECT_DENIED")
+                self.runtime.socket_lost(self.last_error)
 
     def _frame_headers(self, frame: Any) -> dict[str, str]:
         if len(frame.headers) > 32:
@@ -296,6 +410,7 @@ class FeishuSocketClient(Client):  # type: ignore[misc]  # Pinned SDK has no typ
             self._fragments.clear()
             self._buffered = 0
             self._epoch = ""
+            self.last_error = "FEISHU_FRAGMENT_EXPIRED"
             self.runtime.socket_lost("FEISHU_FRAGMENT_EXPIRED")
             raise DomainError("FEISHU_FRAGMENT_EXPIRED", "Incomplete message expired", 503)
 

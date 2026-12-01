@@ -79,6 +79,7 @@ def test_live_worker_sees_actual_scope_and_edit_hashes_without_expanding_authori
     env = coding_environment(engine, tmp_path, supplier_hook=supplier)
     try:
         text = env.experiment(env.input_id)
+        env.experiment.run_one()
         result_file = next(env.experiment.artifacts.glob("*/result.json"))
         result = json.loads(result_file.read_text())
         assert result["business_task_completed"] is False
@@ -88,7 +89,7 @@ def test_live_worker_sees_actual_scope_and_edit_hashes_without_expanding_authori
             assert 4 <= len(seen) <= env.experiment.runtime_profile.limits.max_model_calls
             assert result["verification"] == "incomplete"
             assert result["tree_before"] != result["tree_after"]
-            assert "生成代码差异" in text
+            assert "编码请求已登记" in text
         else:
             assert len(seen) == 1 and result["coding_status"] == "denied"
             assert result["reason_code"] == (

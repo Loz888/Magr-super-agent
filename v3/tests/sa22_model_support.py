@@ -34,11 +34,15 @@ def model_environment(
     question="请解释这段授权仓库代码 @_user_1",
     history_turns=0,
     task_status=False,
+    additional_senders=(),
+    additional_topics=(),
 ):
     engine.settings = engine.settings.model_copy(
         update={"allow_paid": True, "allow_external_write": True}
     )
-    old = compose(engine)
+    old = compose(
+        engine, additional_senders=additional_senders, additional_topics=additional_topics
+    )
     source = old.source
     environment = SimpleNamespace(
         engine=engine, service=engine.project_budgets, cookie=source.cookie
@@ -69,7 +73,10 @@ def model_environment(
         "accounting_ref": "sa22-new-model-slice",
     }
     raw["notification"]["data_classes"] = ["public_summary", "private_summary"]
-    raw["notification"]["content_classes"] = ["necessary_question", "verified_result"]
+    classes = ["necessary_question", "verified_result"]
+    if additional_topics:
+        classes.extend(["coding_admission", "coding_result"])
+    raw["notification"]["content_classes"] = classes
     raw["notification"]["max_bytes"] = 4096
     saved = engine.source_policies.save(
         source.cookie,
@@ -126,7 +133,7 @@ def model_environment(
             "policy_revision": 3,
             "policy_sha256": saved["definition_sha256"],
             "profile_sha256": profile.profile_sha256,
-            "content_classes": ("necessary_question", "verified_result"),
+            "content_classes": tuple(classes),
         }
     )
     engine.source_notifications.configure(

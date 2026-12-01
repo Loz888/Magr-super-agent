@@ -87,7 +87,9 @@ def _describe(
         if (
             previous["identity_id"] != source.row["identity_id"]
             or item.event.sender != event.sender
-            or item.event.source_thread != event.source_thread
+            or item.event.source_thread.conversation_key != event.source_thread.conversation_key
+            or (event.source_thread.native_thread_id is not None
+                and item.event.source_thread != event.source_thread)
         ):
             raise denied()
     if binding["input_id"] not in origins:
@@ -100,6 +102,9 @@ def _describe(
         "ORDER BY v.observed_at DESC,v.verification_id DESC LIMIT 1",
         (binding["coding_id"],),
     ).fetchone()
+    from mgar_v3.super_agent.source_group_replies import can_review, current_result, result_summary
+
+    group_result = current_result(conn, run)
     operations = conn.execute(
         "SELECT count(*) FILTER (WHERE state='unknown') unknown,"
         "bool_or(capability='write' AND state='known' AND result_code='ok') edited "
@@ -141,6 +146,20 @@ def _describe(
         if verification else "原运行尚无最终树验证记录。"
     )
     review = "有工作区编辑记录，仍待核验。" if operations["edited"] else "尚无编辑回执。"
+    if group_result is not None:
+        reviewable = can_review(engine, conn, group_result, source)
+        if reviewable:
+            # A task's status survives body retention; its derived patch keeps
+            # the stricter original content ACL used by the review endpoint.
+            try:
+                store._run(run["run_id"], content=True)
+            except DomainError:
+                reviewable = False
+        tests = result_summary(
+            group_result, reviewable=reviewable,
+            public_origin=engine.settings.web_public_origin,
+        )
+        review = ""
     access.check()
     return (
         f"任务 {run['ticket_id']} · {state}\n{tests}{review}\n{notice}"

@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from mgar_v3.domain import DomainError, digest
 from mgar_v3.sources.domain import ActorRef
 from mgar_v3.sources.ingress_domain import ItemMetadata
+from mgar_v3.super_agent.policy_domain import ContentClass
 from mgar_v3.super_agent.source_correlation_domain import CorrelationInputRef
 from mgar_v3.super_agent.source_notification_domain import (
     ACTION_TYPE,
@@ -138,183 +139,219 @@ class SourceNotifications(NotificationStore):
     def plan(self, cookie: str, request: NotificationPlanRequest) -> Row:
         with self.engine.transaction() as conn:
             user = self._console(conn, cookie)
-            ref = request.source_input
-            if ref.project_id != self.project:
-                raise denied("PROJECT_DENIED")
-            config, settings = self._config(conn, ref.source_instance_id)
-            _, definition, profile = self._policy(conn, settings, ref.source_instance_id, user)
-            run = self.engine._run(conn, request.run_id)
-            source = self._source(conn, run, ref, settings)
-            if request.content_class not in settings.content_classes:
-                raise denied("CONTENT_CLASS_DENIED")
-            facts = self._facts(conn, run, request.content_class)
-            template = render(facts)
-            if (
-                len(template.body.encode()) > definition.notification.max_bytes
-                or template.data_class not in definition.notification.data_classes
-            ):
-                raise denied("CONTENT_LIMIT")
-            destination = settings.destination.model_dump(mode="json")
-            native_destination = delivery_scope(destination)
-            key = delivery_key(
+            return self._plan_conn(conn, request, user)
+
+    def _plan_conn(self, conn: Connection, request: NotificationPlanRequest, user: UUID) -> Row:
+        ref = request.source_input
+        if ref.project_id != self.project:
+            raise denied("PROJECT_DENIED")
+        config, settings = self._config(conn, ref.source_instance_id)
+        _, definition, profile = self._policy(conn, settings, ref.source_instance_id, user)
+        run = self.engine._run(conn, request.run_id)
+        source = self._source(conn, run, ref, settings, content_class=request.content_class)
+        if request.content_class not in settings.content_classes:
+            raise denied("CONTENT_CLASS_DENIED")
+        facts = self._facts(conn, run, request.content_class)
+        template = render(facts)
+        if (
+            len(template.body.encode()) > definition.notification.max_bytes
+            or template.data_class not in definition.notification.data_classes
+        ):
+            raise denied("CONTENT_LIMIT")
+        current_destination = settings.destination_for(source.item.event.source_thread)
+        if current_destination is None:
+            raise denied("SOURCE_OR_DESTINATION_CHANGED")
+        destination = current_destination.model_dump(mode="json")
+        native_destination = delivery_scope(destination)
+        key = delivery_key(
+            self.project,
+            str(run["run_id"]),
+            facts.cause_sha256,
+            destination,
+            request.content_class,
+        )
+        # Native-address lookup also covers immutable pre-fix intents whose
+        # saved keys included a target alias. Keep their original keys and
+        # approvals, including unknown/cancelled outcomes, rather than
+        # creating another Action when the key algorithm changes.
+        existing = conn.execute(
+            "SELECT action_id FROM app.sa_notification_intents "
+            "WHERE project_id=%s AND run_id=%s AND cause_sha256=%s AND content_class=%s "
+            "AND destination->'thread'=%s::jsonb ORDER BY created_at,action_id LIMIT 1",
+            (
                 self.project,
-                str(run["run_id"]),
+                run["run_id"],
                 facts.cause_sha256,
-                destination,
                 request.content_class,
-            )
-            # Native-address lookup also covers immutable pre-fix intents whose
-            # saved keys included a target alias. Keep their original keys and
-            # approvals, including unknown/cancelled outcomes, rather than
-            # creating another Action when the key algorithm changes.
-            existing = conn.execute(
-                "SELECT action_id FROM app.sa_notification_intents "
-                "WHERE project_id=%s AND run_id=%s AND cause_sha256=%s AND content_class=%s "
-                "AND destination->'thread'=%s::jsonb ORDER BY created_at,action_id LIMIT 1",
-                (
-                    self.project,
-                    run["run_id"],
-                    facts.cause_sha256,
-                    request.content_class,
-                    json.dumps(native_destination),
-                ),
-            ).fetchone()
-            if existing is not None:
-                self._event(
-                    conn,
-                    ref.source_instance_id,
-                    "duplicate",
-                    "ALREADY_PLANNED",
-                    existing["action_id"],
-                )
-                return {
-                    "action_id": existing["action_id"],
-                    "created": False,
-                    "reason_code": "NOTIFICATION_DUPLICATE",
-                }
-            now = self.now(conn)
-            expires = min(
-                source.expires, settings.valid_until, now + timedelta(seconds=settings.ttl_seconds)
-            )
-            if expires <= now + timedelta(seconds=1):
-                raise denied("EXPIRED")
-            aggregation = digest(
-                [self.project, str(run["run_id"]), native_destination, request.content_class]
-            )
-            superseded = conn.execute(
-                "UPDATE app.actions a SET status='cancelled',"
-                "reason_code='NOTIFICATION_AGGREGATED' FROM app.sa_notification_intents n "
-                "WHERE a.action_id=n.action_id AND n.project_id=%s AND n.run_id=%s "
-                "AND n.content_class=%s AND n.destination->'thread'=%s::jsonb "
-                "AND n.created_at>%s AND a.status='ready' RETURNING a.action_id",
-                (
-                    self.project,
-                    run["run_id"],
-                    request.content_class,
-                    json.dumps(native_destination),
-                    now - timedelta(seconds=settings.aggregation_seconds),
-                ),
-            ).fetchall()
-            for old in superseded:
-                conn.execute(
-                    "UPDATE app.outbox SET status='cancelled' WHERE action_id=%s "
-                    "AND status='ready'",
-                    (old["action_id"],),
-                )
-            payload = {
-                "notification_version": NOTIFICATION_VERSION,
-                "body": template.body,
-                "template": template.template_version,
-                "content_class": request.content_class,
-                "body_sha256": template.body_sha256,
-                "cause_sha256": facts.cause_sha256,
-                "destination_sha256": digest(destination),
-                "idempotency_key": key,
-            }
-            action_id = uuid4()
-            actual_hash = digest(
-                {
-                    "type": ACTION_TYPE,
-                    "target": settings.destination.target,
-                    "payload": payload,
-                    "base_revision": run["thread_revision"],
-                }
-            )
-            conn.execute(
-                "INSERT INTO app.actions(action_id,run_id,action_type,target,payload,"
-                "payload_hash,base_revision,execution_epoch,fencing_token,dedupe_key,"
-                "status,expires_at) "
-                "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,1,%s,'ready',%s)",
-                (
-                    action_id,
-                    run["run_id"],
-                    ACTION_TYPE,
-                    settings.destination.target,
-                    Jsonb(payload),
-                    actual_hash,
-                    run["thread_revision"],
-                    run["execution_epoch"],
-                    "source-notification:" + key,
-                    expires,
-                ),
-            )
-            values = {
-                "action_id": action_id,
-                "project_id": self.project,
-                "source_instance_id": ref.source_instance_id,
-                "control_revision": config["revision"],
-                "run_id": run["run_id"],
-                "ticket_id": run["ticket_id"],
-                "input_id": ref.input_id,
-                "source_ref": Jsonb(ref.model_dump(mode="json")),
-                "policy_id": settings.policy_id,
-                "policy_revision": settings.policy_revision,
-                "profile_sha256": settings.profile_sha256,
-                "destination": Jsonb(destination),
-                "sender": Jsonb(profile.sender.model_dump(mode="json")),
-                "content_class": request.content_class,
-                "cause_sha256": facts.cause_sha256,
-                "facts_sha256": template.facts_sha256,
-                "body_sha256": template.body_sha256,
-                "payload_sha256": actual_hash,
-                "idempotency_key": key,
-                "aggregation_key": aggregation,
-                "expires_at": expires,
-            }
-            conn.execute(
-                "INSERT INTO app.sa_notification_intents("
-                + ",".join(values)
-                + ") VALUES("
-                + ",".join("%s" for _ in values)
-                + ")",
-                tuple(values.values()),
-            )
-            conn.execute(
-                "INSERT INTO app.approvals(approval_id,action_id,actor,payload_hash) "
-                "VALUES(%s,%s,%s,%s)",
-                (uuid4(), action_id, "notification-policy:" + str(user), actual_hash),
-            )
-            conn.execute(
-                "INSERT INTO app.outbox(outbox_id,action_id,status,next_retry_at) "
-                "VALUES(%s,%s,'ready',%s)",
-                (uuid4(), action_id, now + timedelta(seconds=settings.aggregation_seconds)),
-            )
+                json.dumps(native_destination),
+            ),
+        ).fetchone()
+        if existing is not None:
             self._event(
                 conn,
                 ref.source_instance_id,
-                "aggregated" if superseded else "planned",
-                "EXACT_TEMPLATE_APPROVED",
-                action_id,
+                "duplicate",
+                "ALREADY_PLANNED",
+                existing["action_id"],
             )
             return {
-                "action_id": action_id,
-                "created": True,
-                "payload_sha256": actual_hash,
-                "body_sha256": template.body_sha256,
-                "expires_at": expires,
-                "superseded": len(superseded),
-                "sent": False,
+                "action_id": existing["action_id"],
+                "created": False,
+                "reason_code": "NOTIFICATION_DUPLICATE",
             }
+        now = self.now(conn)
+        expires = min(
+            source.expires, settings.valid_until, now + timedelta(seconds=settings.ttl_seconds)
+        )
+        if expires <= now + timedelta(seconds=1):
+            raise denied("EXPIRED")
+        aggregation = digest(
+            [self.project, str(run["run_id"]), native_destination, request.content_class]
+        )
+        superseded = conn.execute(
+            "UPDATE app.actions a SET status='cancelled',"
+            "reason_code='NOTIFICATION_AGGREGATED' FROM app.sa_notification_intents n "
+            "WHERE a.action_id=n.action_id AND n.project_id=%s AND n.run_id=%s "
+            "AND n.content_class=%s AND n.destination->'thread'=%s::jsonb "
+            "AND n.created_at>%s AND a.status='ready' RETURNING a.action_id",
+            (
+                self.project,
+                run["run_id"],
+                request.content_class,
+                json.dumps(native_destination),
+                now - timedelta(seconds=settings.aggregation_seconds),
+            ),
+        ).fetchall()
+        for old in superseded:
+            conn.execute(
+                "UPDATE app.outbox SET status='cancelled' WHERE action_id=%s "
+                "AND status='ready'",
+                (old["action_id"],),
+            )
+        payload = {
+            "notification_version": NOTIFICATION_VERSION,
+            "body": template.body,
+            "template": template.template_version,
+            "content_class": request.content_class,
+            "body_sha256": template.body_sha256,
+            "cause_sha256": facts.cause_sha256,
+            "destination_sha256": digest(destination),
+            "idempotency_key": key,
+        }
+        action_id = uuid4()
+        actual_hash = digest(
+            {
+                "type": ACTION_TYPE,
+                "target": current_destination.target,
+                "payload": payload,
+                "base_revision": run["thread_revision"],
+            }
+        )
+        conn.execute(
+            "INSERT INTO app.actions(action_id,run_id,action_type,target,payload,"
+            "payload_hash,base_revision,execution_epoch,fencing_token,dedupe_key,"
+            "status,expires_at) "
+            "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,1,%s,'ready',%s)",
+            (
+                action_id,
+                run["run_id"],
+                ACTION_TYPE,
+                current_destination.target,
+                Jsonb(payload),
+                actual_hash,
+                run["thread_revision"],
+                run["execution_epoch"],
+                "source-notification:" + key,
+                expires,
+            ),
+        )
+        values = {
+            "action_id": action_id,
+            "project_id": self.project,
+            "source_instance_id": ref.source_instance_id,
+            "control_revision": config["revision"],
+            "run_id": run["run_id"],
+            "ticket_id": run["ticket_id"],
+            "input_id": ref.input_id,
+            "source_ref": Jsonb(ref.model_dump(mode="json")),
+            "policy_id": settings.policy_id,
+            "policy_revision": settings.policy_revision,
+            "profile_sha256": settings.profile_sha256,
+            "destination": Jsonb(destination),
+            "sender": Jsonb(profile.sender.model_dump(mode="json")),
+            "content_class": request.content_class,
+            "cause_sha256": facts.cause_sha256,
+            "facts_sha256": template.facts_sha256,
+            "body_sha256": template.body_sha256,
+            "payload_sha256": actual_hash,
+            "idempotency_key": key,
+            "aggregation_key": aggregation,
+            "expires_at": expires,
+        }
+        conn.execute(
+            "INSERT INTO app.sa_notification_intents("
+            + ",".join(values)
+            + ") VALUES("
+            + ",".join("%s" for _ in values)
+            + ")",
+            tuple(values.values()),
+        )
+        conn.execute(
+            "INSERT INTO app.approvals(approval_id,action_id,actor,payload_hash) "
+            "VALUES(%s,%s,%s,%s)",
+            (uuid4(), action_id, "notification-policy:" + str(user), actual_hash),
+        )
+        conn.execute(
+            "INSERT INTO app.outbox(outbox_id,action_id,status,next_retry_at) "
+            "VALUES(%s,%s,'ready',%s)",
+            (uuid4(), action_id, now + timedelta(seconds=settings.aggregation_seconds)),
+        )
+        self._event(
+            conn,
+            ref.source_instance_id,
+            "aggregated" if superseded else "planned",
+            "EXACT_TEMPLATE_APPROVED",
+            action_id,
+        )
+        return {
+            "action_id": action_id,
+            "created": True,
+            "payload_sha256": actual_hash,
+            "body_sha256": template.body_sha256,
+            "expires_at": expires,
+            "superseded": len(superseded),
+            "sent": False,
+        }
+
+    def plan_coding_admission(self, conn: Connection, run_id: UUID) -> Row | None:
+        return self._plan_coding(conn, run_id, "coding_admission")
+
+    def plan_coding_result(self, conn: Connection, run_id: UUID) -> Row | None:
+        return self._plan_coding(conn, run_id, "coding_result")
+
+    def _plan_coding(self, conn: Connection, run_id: UUID, kind: ContentClass) -> Row | None:
+        """Save a reply inside the business transaction when the original destination permits it."""
+        self._conn(conn)
+        binding = conn.execute(
+            "SELECT source_instance_id,input_id FROM app.sa_coding_bindings "
+            "WHERE project_id=%s AND run_id=%s AND state='admitted'",
+            (self.project, run_id),
+        ).fetchone()
+        if binding is None or not self._ready(conn):
+            return None
+        try:
+            config, settings = self._config(conn, binding["source_instance_id"])
+            if kind not in settings.content_classes:
+                return None
+            source = self.engine.source_correlations._input(conn, binding["input_id"])
+            request = NotificationPlanRequest(run_id=run_id, source_input=source.ref,
+                                              content_class=kind)
+            return self._plan_conn(conn, request, config["signed_by"])
+        except DomainError as error:
+            if error.code != "NOTIFICATION_NOT_CONFIGURED":
+                self._event(conn, binding["source_instance_id"], "blocked",
+                            "CODING_REPLY_UNAVAILABLE")
+            return None
 
     def validate_action(self, conn: Connection, action: Row, run: Row) -> None:
         intent = self._intent(conn, action["action_id"])
@@ -322,12 +359,15 @@ class SourceNotifications(NotificationStore):
         _, definition, _ = self._policy(
             conn, settings, intent["source_instance_id"], config["signed_by"]
         )
-        self._source(
+        source = self._source(
             conn,
             run,
             CorrelationInputRef.model_validate_json(json.dumps(intent["source_ref"])),
-            settings,
+            settings, content_class=intent["content_class"],
         )
+        current_destination = settings.destination_for(source.item.event.source_thread)
+        if current_destination is None:
+            raise denied("SOURCE_OR_DESTINATION_CHANGED")
         facts = self._facts(conn, run, intent["content_class"])
         template = render(facts)
         payload = action["payload"]
@@ -339,12 +379,14 @@ class SourceNotifications(NotificationStore):
             config["revision"] != intent["control_revision"]
             or not action["unexpired"]
             or intent["expires_at"] <= self.now(conn)
-            or action["target"] != settings.destination.target
-            or intent["destination"] != settings.destination.model_dump(mode="json")
+            or action["target"] != current_destination.target
+            or intent["destination"] != current_destination.model_dump(mode="json")
             or intent["profile_sha256"] != settings.profile_sha256
             or intent["content_class"] not in settings.content_classes
-            or action["execution_epoch"] != run["execution_epoch"]
-            or action["base_revision"] != run["thread_revision"]
+            or (intent["content_class"] not in {"coding_admission", "coding_result"}
+                and action["execution_epoch"] != run["execution_epoch"])
+            or (intent["content_class"] != "coding_admission"
+                and action["base_revision"] != run["thread_revision"])
             or facts.cause_sha256 != intent["cause_sha256"]
             or template.facts_sha256 != intent["facts_sha256"]
             or template.body != payload.get("body")

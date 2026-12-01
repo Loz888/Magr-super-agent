@@ -42,6 +42,7 @@ def test_copied_display_quote_dispatches_exact_frozen_request(engine, tmp_path):
         service.deterministic_coding = lambda identifier: manager.case_for(identifier) is not None
         outcome = service.process(input_id)
         assert outcome["action_id"]
+        assert manager.run_one()["run_id"] == target["run_id"]
         with engine.transaction() as conn:
             binding = conn.execute(
                 "SELECT run_id FROM app.sa_coding_bindings WHERE input_id=%s",

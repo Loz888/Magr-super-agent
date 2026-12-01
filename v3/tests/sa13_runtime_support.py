@@ -5,6 +5,7 @@ import os
 import subprocess
 from contextlib import contextmanager
 from hashlib import sha256
+from pathlib import Path
 
 from sa07_support import PRICE
 from sa13_support import new_source, setup
@@ -36,7 +37,11 @@ from mgar_v3.super_agent.source_scheduler_runtime import (
     SchedulerRuntimeProfile,
 )
 
-IMAGE = "sha256:efad10932c12f9d6f2408fe960e9a292c4bdbac0f8365387838acbe4f0fdd2b6"
+# A fresh engineering candidate uses the locally built, recorded image digest.
+# Keep the original lock for older checkouts that already have that image.
+_lock = Path(__file__).resolve().parents[1] / ".local/r03/sandbox-lock.json"
+IMAGE = (IsolatedExecutionBroker._image_from_lock(_lock) if _lock.is_file()
+         else "sha256:efad10932c12f9d6f2408fe960e9a292c4bdbac0f8365387838acbe4f0fdd2b6")
 COMMAND = ("python3", "-m", "unittest", "discover", "-s", "../tests", "-p", "test_*.py")
 BAD = "def total(values):\n    return sum(values) - 2\n"
 WRONG = "def total(values):\n    return sum(values) - 1\n"

@@ -2717,6 +2717,29 @@
       "boundary": "red command still feeds same Run; only current trusted green stops as incomplete awaiting independent, never Task Done or verified"
     }
   },
+  "SA22-CLOUD-GROUP": {
+    "tests": [
+      "tests/test_sa22_group_service.py",
+      "tests/test_group_routing.py",
+      "tests/test_sa22_cloud_connection.py",
+      "tests/test_group_reply_scope.py",
+      "tests/test_group_verifier_version.py",
+      "tests/test_sa22_group_verifier.py",
+      "tests/test_sa22_group_admission.py",
+      "tests/test_group_repair_review.py",
+      "tests/test_group_saved_edit_recovery.py",
+      "tests/test_sa22_coding_transport_loss.py",
+      "tests/test_source_notification_integration.py::test_remote_acceptance_response_loss_is_unknown_then_query_only",
+      "tests/test_source_notification_integration.py::test_no_reliable_query_retains_unknown_and_waits_manual",
+      "tests/test_sa22_soak_pg_recovery.py"
+    ],
+    "timeout_seconds": 3600,
+    "components": {
+      "environment": "Dedicated real PostgreSQL databases, CAS and pinned Docker image, controlled Feishu and model transports",
+      "verifier": "Separately installed Harness CLI, fixed commits, predeclared regression and original tests",
+      "scope": "Cloud group engineering and fault qualification. Continuous window, independent routing holdout, live pilot and formal release are tracked separately."
+    }
+  },
   "SAV1-22-SANDBOX-IO-RECOVERY-R1": {
     "tests": [
       "tests/test_sa22_sandbox_io_recovery.py::test_private_process_permissions_red_output_and_derived_lease_follow_original_authority[True]"

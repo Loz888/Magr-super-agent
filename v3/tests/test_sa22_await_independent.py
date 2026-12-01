@@ -63,6 +63,7 @@ def test_public_result_stops_only_after_current_green_and_keeps_independent_gate
     holder["env"] = env
     try:
         env.experiment(env.input_id)
+        env.experiment.run_one()
         result = json.loads(next(env.experiment.artifacts.glob("*/result.json")).read_text())
         assert result["reason_code"] == "awaiting_independent_review"
         assert result["coding_status"] == "incomplete"

@@ -34,7 +34,8 @@ Capability = Literal[
 ]
 RequestKind = Literal["explicit_request", "team_rule", "follow_up"]
 ContentClass = Literal[
-    "verified_result", "necessary_question", "review_available", "critical_fault"
+    "verified_result", "necessary_question", "review_available", "critical_fault",
+    "coding_admission", "coding_result",
 ]
 DataClass = Literal["public_summary", "private_summary", "private_log"]
 Nonnegative = Annotated[int, Field(strict=True, ge=0)]
@@ -221,7 +222,7 @@ class NotificationDestination(Model):
 class NotificationGrant(Model):
     enabled: bool = Field(default=False, strict=True)
     destinations: Annotated[tuple[NotificationDestination, ...], Field(max_length=20)] = ()
-    content_classes: Annotated[tuple[ContentClass, ...], Field(max_length=4)] = ()
+    content_classes: Annotated[tuple[ContentClass, ...], Field(max_length=6)] = ()
     data_classes: Annotated[tuple[DataClass, ...], Field(max_length=3)] = ()
     max_bytes: Annotated[int, Field(strict=True, ge=0, le=65536)] = 0
     max_per_hour: Annotated[int, Field(strict=True, ge=0, le=100)] = 0

@@ -69,3 +69,5 @@ HTTPS屏蔽组件、旧Watchdog、MCP及Worker内部接口，并移除内部鉴�
 `make verify TASK=SAV1-20`注册正式55个独特用例；本轮按用户要求只首次运行新增范围，修复只复验失败用例/目标。已通过的准备70/客户端18与正式成绩按各自源码版本保留；不能称最后候选一次全量143PASS。旧准备overlay入口只用于其固定源码归档，正式验收不重复安装草案。
 
 可运行离线盘点`python -m mgar_v3.super_agent.source_operations_audit`，核对50份正式迁移、19份Source目录、schema、全部产物引用与共享确认。加`--main-local`仅用于本工作副本原55435主库的只读核对，不运行SQL迁移。该盘点是机械证据，不替代独立验收或真实72小时运行。
+
+飞书群消息驱动的单槽部署、新主机 Shadow 启动、后台 Worker 和 Owner 续期操作见[群执行服务](GROUP_SERVICE.md)。

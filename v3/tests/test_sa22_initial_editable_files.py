@@ -88,6 +88,7 @@ def test_first_max_request_can_edit_two_files_without_context_discovery(engine, 
     )
     try:
         env.experiment(env.input_id)
+        env.experiment.run_one()
         assert len(seen) == 1
         result = json.loads(next(env.experiment.artifacts.glob("*/result.json")).read_text())
         patch = next(env.experiment.artifacts.glob("*/patch.diff")).read_text()

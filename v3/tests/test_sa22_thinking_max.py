@@ -170,6 +170,7 @@ def test_code_thinking_replays_exact_scoped_encrypted_history_across_actual_tool
         env.experiment.runtime_profile = runtime
         engine.source_coding.runtime = SourceCodingRuntime(engine.source_coding, runtime)
         env.experiment(env.input_id)
+        env.experiment.run_one()
         result = json.loads(next(env.experiment.artifacts.glob("*/result.json")).read_text())
         assert 4 <= len(seen) <= 8 and encrypted_observed
         assert result["tree_before"] != result["tree_after"]
@@ -263,6 +264,7 @@ def test_local_model_input_rejection_is_known_zero_without_refunding_any_remote_
         env.experiment.runtime_profile = runtime
         engine.source_coding.runtime = SourceCodingRuntime(engine.source_coding, runtime)
         env.experiment(env.input_id)
+        env.experiment.run_one()
         assert env.requests == []
         with engine.transaction() as c:
             rows = c.execute("SELECT status,settled_micros FROM app.usage_calls").fetchall()

@@ -123,7 +123,10 @@ def signed(env, raw, *, headers=None, timestamp=None, nonce=None, encrypted=Fals
     return TransportEnvelope(values, data)
 
 
-def setup(engine, *, history=False, settings_changes=None, receive=None, mode="auto_investigate"):
+def setup(
+    engine, *, history=False, settings_changes=None, receive=None, mode="auto_investigate",
+    additional_senders=(),
+):
     accounts = WebAccounts(engine)
     owner = accounts.create_owner(
         LoginInput(username="test-owner", password=SecretStr("fixture-owner-password"))
@@ -155,7 +158,7 @@ def setup(engine, *, history=False, settings_changes=None, receive=None, mode="a
         "tenant_key": TENANT,
         "bot_open_id": BOT_ID,
         "chat_ids": (CHAT_ID,),
-        "sender_open_ids": (SENDER_ID,),
+        "sender_open_ids": (SENDER_ID, *additional_senders),
         "context_bot_open_ids": (CONTEXT_BOT_ID,),
         "events": EVENTS,
         "requested_scopes": (AT_SCOPE, ALL_SCOPE, HISTORY_SCOPE) if history else (AT_SCOPE,),
@@ -191,9 +194,20 @@ def setup(engine, *, history=False, settings_changes=None, receive=None, mode="a
         ),
     )
     actor = adapter.verify_identity(instance, signed(provisional, payload())).actor
+    actors = [actor]
+    for sender in additional_senders:
+        message = signed(provisional, payload(sender=sender, message_id="identity-" + sender))
+        proof = identities.authenticate(source_id, message)
+        evidence = next(row for row in identities.evidence(cookie)
+                        if row["evidence_id"] == proof.evidence_id)
+        identities.bind(cookie, BindIdentity(
+            evidence_id=proof.evidence_id, expected_identity_revision=evidence["identity_revision"],
+            roles=("context_provider", "requester"), review_ref="SA22-group-authorized-identity",
+        ))
+        actors.append(adapter.verify_identity(instance, message).actor)
     raw = definition(instance, mode=mode).model_dump(mode="json")
     raw["selector"].update(
-        actors=[actor.model_dump(mode="json")],
+        actors=[item.model_dump(mode="json") for item in actors],
         conversations=list(settings.chat_ids),
         event_kinds=list(settings.events),
     )

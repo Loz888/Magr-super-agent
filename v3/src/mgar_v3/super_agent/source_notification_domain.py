@@ -7,7 +7,7 @@ from uuid import UUID
 from pydantic import AwareDatetime, ConfigDict, Field, model_validator
 
 from mgar_v3.domain import Model, digest
-from mgar_v3.sources.domain import Sha256
+from mgar_v3.sources.domain import Sha256, SourceThreadRef
 from mgar_v3.super_agent.policy_domain import ContentClass, NotificationDestination
 from mgar_v3.super_agent.source_correlation_domain import CorrelationInputRef
 
@@ -26,7 +26,10 @@ class NotificationSettings(NotificationModel):
     policy_sha256: Sha256
     profile_sha256: Sha256
     destination: NotificationDestination
-    content_classes: Annotated[tuple[ContentClass, ...], Field(min_length=1, max_length=4)]
+    additional_destinations: tuple[NotificationDestination, ...] = Field(
+        default=(), max_length=19, exclude_if=lambda value: not value
+    )
+    content_classes: Annotated[tuple[ContentClass, ...], Field(min_length=1, max_length=6)]
     cooldown_seconds: Annotated[int, Field(strict=True, ge=1, le=86400)] = 300
     aggregation_seconds: Annotated[int, Field(strict=True, ge=0, le=300)] = 5
     ttl_seconds: Annotated[int, Field(strict=True, ge=30, le=86400)] = 3600
@@ -37,11 +40,19 @@ class NotificationSettings(NotificationModel):
     def bounded(self) -> Self:
         if not timedelta(0) < self.valid_until - self.valid_from <= timedelta(days=7):
             raise ValueError("Explicit notification validity is at most seven days")
+        threads = [dest.thread for dest in (self.destination, *self.additional_destinations)]
+        if any(t.scope != threads[0].scope or t.conversation_id != threads[0].conversation_id
+               for t in threads) or len({t.native_thread_id for t in threads}) != len(threads):
+            raise ValueError("Notification topics must be distinct and in the same installed group")
         if len(set(self.content_classes)) != len(self.content_classes):
             raise ValueError("Content classes must be distinct")
         if self.aggregation_seconds >= self.ttl_seconds:
             raise ValueError("Aggregation must fit the notification TTL")
         return self
+
+    def destination_for(self, thread: SourceThreadRef) -> NotificationDestination | None:
+        return next((dest for dest in (self.destination, *self.additional_destinations)
+                     if dest.thread == thread), None)
 
     @property
     def settings_sha256(self) -> str:
@@ -84,6 +95,10 @@ class NotificationFacts(NotificationModel):
     needs_input: bool = False
     critical: bool = False
     source_receipt: bool = False
+    group_reply: str | None = Field(
+        default=None, min_length=1, max_length=512, exclude_if=lambda v: v is None
+    )
+    coding_summary: str | None = Field(default=None, max_length=460, exclude_if=lambda v: v is None)
     answer_ref: Annotated[str | None, Field(max_length=200)] = None
     conversation_status: Literal["model_unknown", "budget", "invalid", "error"] | None = None
 

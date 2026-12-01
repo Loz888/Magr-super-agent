@@ -91,6 +91,7 @@ def test_private_process_permissions_red_output_and_derived_lease_follow_origina
         env = coding_environment(engine, tmp_path, supplier_hook=supplier)
         holder["env"] = env
         env.experiment(env.input_id)
+        env.experiment.run_one()
         with engine.transaction() as conn:
             writes = conn.execute(
                 "SELECT step_key FROM app.sa_coding_operations WHERE capability='write'"

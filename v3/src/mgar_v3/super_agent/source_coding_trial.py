@@ -58,10 +58,9 @@ def current_trial(
     ready = conn.execute("SELECT to_regclass('app.sa_coding_trial_authorizations') AS t").fetchone()
     if profile.trial_id is None or not ready or not ready["t"]:
         raise _deny()
-    row = conn.execute(
-        "SELECT * FROM app.sa_coding_trial_authorizations WHERE trial_id=%s AND project_id=%s",
-        (profile.trial_id, engine.settings.project_id),
-    ).fetchone()
+    from mgar_v3.super_agent.source_group_grants import effective_authorization
+
+    row = effective_authorization(conn, profile.trial_id, engine.settings.project_id)
     if row is None:
         raise _deny()
     p = engine.source_policies._current(conn, row["policy_id"])

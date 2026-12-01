@@ -616,11 +616,15 @@ class Engine:
             )
             return snapshot
 
-    def _invalidate_proposals(self, conn: Connection, run_id: UUID) -> int:
+    def _invalidate_proposals(
+        self, conn: Connection, run_id: UUID, *, preserve_coding_replies: bool = False
+    ) -> int:
         rows = conn.execute(
             "UPDATE app.actions SET status='expired' WHERE run_id=%s "
-            "AND status IN ('proposed','approved','ready') RETURNING action_id",
-            (run_id,),
+            "AND status IN ('proposed','approved','ready') AND NOT (%s AND "
+            "action_type='source_notification' AND coalesce(payload->>'content_class','') "
+            "IN ('coding_admission','coding_result')) RETURNING action_id",
+            (run_id, preserve_coding_replies),
         ).fetchall()
         conn.execute(
             "UPDATE app.outbox SET status='cancelled' WHERE action_id IN "

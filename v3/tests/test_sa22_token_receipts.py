@@ -88,6 +88,7 @@ def test_scoped_thinking_reserves_actual_wire_bound_and_settles_canonical_tokens
         env.experiment.runtime_profile = runtime
         engine.source_coding.runtime = SourceCodingRuntime(engine.source_coding, runtime)
         env.experiment(env.input_id)
+        env.experiment.run_one()
         view = engine.project_budgets.inspect(
             env.source.cookie, "project", engine.settings.project_id
         )

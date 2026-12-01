@@ -1,0 +1,26 @@
+[Unit]
+Description=MAGR Feishu group controller, verifier and background worker
+Wants=network-online.target
+After=network-online.target docker.service
+Conflicts=mgar-sa20-api.service
+
+[Service]
+Type=simple
+User=mgar-sa20-controller
+Group=mgar-sa20-controller
+WorkingDirectory=/opt/mgar-sa20/v3
+EnvironmentFile=/etc/mgar-sa20/controller/server.env
+Environment=MGAR_GROUP_CONFIG=/etc/mgar-sa20/controller/group.json
+Environment=PYTHONNOUSERSITE=1
+ExecStart=/opt/mgar-sa20/v3/.venv/bin/uvicorn mgar_v3.super_agent.source_group_service:create_application --factory --host 127.0.0.1 --port 18080 --workers 1 --no-proxy-headers --no-access-log
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=600
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mgar-sa20/controller /tmp
+
+[Install]
+WantedBy=multi-user.target

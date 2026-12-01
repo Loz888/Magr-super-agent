@@ -46,6 +46,7 @@ def test_test_command_default_cwd_uses_the_signed_profile_before_scope_check(eng
     env = coding_environment(engine, tmp_path, supplier_hook=supplier)
     try:
         env.experiment(env.input_id)
+        env.experiment.run_one()
         result = json.loads(next(env.experiment.artifacts.glob("*/result.json")).read_text())
         assert result["tree_after"] != result["tree_before"]
         assert result["verification"] == "incomplete"

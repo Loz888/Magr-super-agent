@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     local_token: SecretStr = Field(min_length=24)
     watchdog_token: SecretStr | None = Field(default=None, min_length=24)
     web_public_origin: str | None = None
+    group_review_readers_file: Path | None = None
     operations_service_config: Path | None = None
     github_webhook_secret: SecretStr = SecretStr("")
     artifact_root: Path = ROOT / ".local/artifacts"

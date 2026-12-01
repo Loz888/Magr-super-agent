@@ -14,7 +14,7 @@ from starlette._utils import get_route_path
 from starlette.responses import Response
 
 from mgar_v3.coordination.engine import Engine
-from mgar_v3.domain import Model
+from mgar_v3.domain import DomainError, Model
 from mgar_v3.settings import Settings
 from mgar_v3.sources.ports import TransportEnvelope
 from mgar_v3.super_agent.source_operations import denied
@@ -132,6 +132,58 @@ def register(
         except ValueError:
             raise denied("FENCED") from None
         return generation, boot
+
+    from mgar_v3.super_agent.source_group_grants import GroupGrantChange, project_grant
+
+    @app.get(PREFIX + "/group")
+    def group_readiness(
+        request: Request, user: Annotated[BrowserSession, Depends(browser_user)]
+    ) -> JSONResponse:
+        engine = authority(request)
+        with engine.transaction() as conn:
+            engine.source_coding._console(conn, request.cookies[SESSION_COOKIE])
+        service = getattr(request.app.state, "group_service", None)
+        return response(service.readiness() if service else {"mode": "unconfigured"})
+
+    @app.post(PREFIX + "/group/profile")
+    def install_group_profile(
+        request: Request, user: Annotated[BrowserSession, Depends(browser_user)]
+    ) -> JSONResponse:
+        service = getattr(request.app.state, "group_service", None)
+        if service is None or service.source().profile is None:
+            raise denied("GROUP_PROFILE_UNCONFIGURED", 409)
+        engine = authority(request)
+        with engine.transaction() as conn:
+            scoped_owner = engine.source_coding._console(
+                conn, service.source().owner_cookie.get_secret_value()
+            )
+            if scoped_owner != engine.source_coding._console(conn, request.cookies[SESSION_COOKIE]):
+                raise denied("GROUP_OWNER_REQUIRED", 403)
+        return response({"trial_id": service.bind_worker(install=True)})
+
+    @app.get(PREFIX + "/group/grants/{trial_id}")
+    def get_group_grant(
+        request: Request, trial_id: UUID, user: Annotated[BrowserSession, Depends(browser_user)]
+    ) -> JSONResponse:
+        return response(
+            project_grant(authority(request), request.cookies[SESSION_COOKIE], trial_id)
+        )
+
+    @app.put(PREFIX + "/group/grants/{trial_id}")
+    def set_group_grant(
+        request: Request,
+        trial_id: UUID,
+        change: GroupGrantChange,
+        user: Annotated[BrowserSession, Depends(browser_user)],
+    ) -> JSONResponse:
+        value = project_grant(authority(request), request.cookies[SESSION_COOKIE], trial_id, change)
+        service = getattr(request.app.state, "group_service", None)
+        if service and service.manager is None and change.enabled:
+            try:
+                service.bind_worker()
+            except DomainError as error:
+                service.errors["worker_profile"] = error.code
+        return response(value)
 
     @app.get(PREFIX)
     def read(

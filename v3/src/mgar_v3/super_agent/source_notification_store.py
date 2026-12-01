@@ -138,7 +138,8 @@ class NotificationStore:
             or definition.mode not in {"auto_investigate", "auto_repair"}
             or not definition.receive.enabled
             or not grant.enabled
-            or settings.destination not in grant.destinations
+            or any(dest not in grant.destinations
+                   for dest in (settings.destination, *settings.additional_destinations))
             or settings.destination.thread.scope != instance.scope
             or not set(settings.content_classes).issubset(grant.content_classes)
             or "public_summary" not in grant.data_classes
@@ -152,16 +153,23 @@ class NotificationStore:
         return instance, definition, profile
 
     def _source(
-        self, conn: Connection, run: Row, ref: CorrelationInputRef, settings: NotificationSettings
+        self, conn: Connection, run: Row, ref: CorrelationInputRef, settings: NotificationSettings,
+        *, content_class: ContentClass | None = None,
     ) -> _Input:
         source = self.engine.source_correlations._input(conn, ref.input_id)
         if (
             source.ref != ref
             or source.row["policy_id"] != settings.policy_id
             or source.row["policy_revision"] != settings.policy_revision
-            or source.item.event.source_thread != settings.destination.thread
+            or settings.destination_for(source.item.event.source_thread) is None
         ):
             raise denied("SOURCE_OR_DESTINATION_CHANGED")
+        if content_class in {"coding_admission", "coding_result"} and not conn.execute(
+            "SELECT 1 FROM app.sa_coding_bindings WHERE project_id=%s AND run_id=%s AND "
+            "ticket_id=%s AND input_id=%s AND source_state_sha256=%s AND state='admitted'",
+            (self.project, run["run_id"], run["ticket_id"], ref.input_id, ref.state_sha256),
+        ).fetchone():
+            raise denied("CODING_ORIGINAL_INPUT_REQUIRED")
         # Original immutable provenance only. A shared title/topic/hash is not a task link.
         origin = conn.execute(
             "SELECT input_id,source_state_sha256 FROM app.sa_autonomy_attempts "
@@ -211,6 +219,10 @@ class NotificationStore:
         )
         from mgar_v3.super_agent.source_replies import GRAPH, reply_facts
 
+        if kind == "coding_admission" or kind == "coding_result":
+            from mgar_v3.super_agent.source_group_replies import coding_facts
+
+            return coding_facts(self.engine, conn, run, kind)
         if run["graph_version"] == CONVERSATION_GRAPH:
             return conversation_facts(self.engine, conn, run, kind)
         if run["graph_version"] == GRAPH:

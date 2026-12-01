@@ -24,6 +24,7 @@ from mgar_v3.harness.contracts import (
 from mgar_v3.harness.workspace import WorkspaceRegistry
 from mgar_v3.sources.ingress_crypto import BodyCipher
 from mgar_v3.super_agent.budget_domain import PriceQuote
+from mgar_v3.super_agent.policy_domain import PolicyDefinition
 from mgar_v3.super_agent.source_coding import H11_COMMIT, CodingProfile
 from mgar_v3.super_agent.source_coding_domain import (
     CodingGrant,
@@ -45,7 +46,9 @@ from mgar_v3.super_agent.source_coding_trial import (
     R05_SOURCE,
     CodingTrial,
     authorize_trial,
+    current_trial,
 )
+from mgar_v3.super_agent.source_group_verifier import RepairVerifierConfig
 from mgar_v3.super_agent.source_scheduler_domain import (
     ResourceRequest,
     SchedulerClaimRequest,
@@ -64,7 +67,7 @@ from mgar_v3.super_agent.source_scheduler_runtime import (
 from mgar_v3.super_agent.source_trial_limits import validate_owner_trial_limit
 
 if TYPE_CHECKING:
-    from mgar_v3.coordination.engine import Engine
+    from mgar_v3.coordination.engine import Connection, Engine
 
 
 def normalize_coding_mention(text: str) -> str:
@@ -85,19 +88,15 @@ def canonical_request(text: str) -> str:
 
 
 def explicit_coding_request(text: str, *, frozen_request: str | None = None) -> bool:
+    from mgar_v3.super_agent.source_group_routing import is_repair_request
+
     if frozen_request is None:
         text = normalize_coding_mention(text)
     else:
         text = canonical_request(text)
         if text != canonical_request(frozen_request):
             return False
-    return (
-        re.match(
-            r"(?i)^(?:/code\b|/编码|(?:请(?:你)?(?:帮我)?|帮我)(?:修复|修改|实现|新增|编写|重构|添加)|fix\b|implement\b)",
-            text,
-        )
-        is not None
-    )
+    return is_repair_request(text)
 
 
 class SourceCodingExperiment:
@@ -120,19 +119,12 @@ class SourceCodingExperiment:
         with self.engine.transaction() as conn:
             owner = core._console(conn, self.cookie)
             source = self.engine.source_correlations._input(conn, input_id)
-            if not explicit_coding_request(source.text, frozen_request=frozen_request):
-                raise DomainError(
-                    "SOURCE_CODING_EXPLICIT_REQUEST_REQUIRED",
-                    "Explicit coding request required",
-                    403,
-                )
             old = conn.execute(
-                "SELECT coding_id,run_id FROM app.sa_coding_bindings "
-                "WHERE input_id=%s AND project_id=%s",
+                "SELECT * FROM app.sa_coding_bindings WHERE input_id=%s AND project_id=%s",
                 (input_id, self.engine.settings.project_id),
             ).fetchone()
             if old:
-                return old
+                return self._admission(conn, core._view(old))
             identity = conn.execute(
                 "SELECT i.*,p.engine_actor FROM app.source_identities i "
                 "JOIN app.source_principals p "
@@ -143,13 +135,28 @@ class SourceCodingExperiment:
                 raise DomainError(
                     "SOURCE_CODING_IDENTITY_REQUIRED", "Current source identity required", 403
                 )
-            trial = conn.execute(
-                "SELECT * FROM app.sa_coding_trial_authorizations WHERE trial_id=%s",
-                (self.profile.trial_id,),
-            ).fetchone()
-            if trial is None:
+            trial = current_trial(self.engine, conn, self.profile)
+            if (
+                source.row["operation"] != "create"
+                or source.row["context_only"]
+                or source.item.event.addressed != "mention"
+                or source.ref.source_instance_id != trial["source_instance_id"]
+                or source.row["policy_id"] != trial["policy_id"]
+                or not self.runtime_profile.driver.profile.permits_actor(identity["engine_actor"])
+                or not any(
+                    repository.repository.lower() == self.profile.repository.repository
+                    and repository.base_sha == self.profile.repository.base_commit
+                    for repository in source.definition.execution.repositories
+                )
+            ):
                 raise DomainError(
-                    "SOURCE_CODING_TRIAL_REQUIRED", "Current experiment required", 403
+                    "SOURCE_CODING_REQUEST_SCOPE", "Coding request outside grant", 403
+                )
+            if not explicit_coding_request(source.text, frozen_request=frozen_request):
+                raise DomainError(
+                    "SOURCE_CODING_EXPLICIT_REQUEST_REQUIRED",
+                    "Explicit coding request required",
+                    403,
                 )
             now = core.now(conn)
             target = CodingTarget(
@@ -189,32 +196,37 @@ class SourceCodingExperiment:
                 valid_from=now,
                 valid_until=min(source.expires, trial["valid_until"], now + timedelta(minutes=10)),
             )
-            return core.create_target(self.cookie, mandate)
+            binding = core.create_target(self.cookie, mandate)
+            return self._admission(conn, binding)
+
+    def _admission(self, conn: Connection, binding: dict[str, Any]) -> dict[str, Any]:
+        notice = self.engine.source_notifications.plan_coding_admission(conn, binding["run_id"])
+        return {**binding, "action_id": notice["action_id"] if notice else None}
 
     def __call__(self, input_id: UUID, *, frozen_request: str | None = None) -> str:
-        if not explicit_coding_request(self._text(input_id), frozen_request=frozen_request):
-            return "若要实际编码，请使用“请修改／请修复……”并写明目标；本次未运行编码任务。"
         try:
             target = self.submit(input_id, frozen_request=frozen_request)
-            result = self.run_one()
         except DomainError as error:
-            return "隔离编码实验未完成（" + error.code + "）；没有宣称修复成功。"
-        if result is None:
-            return "编码请求已进入原任务队列，等待空闲执行器。任务：" + str(target["run_id"])
-        changed = result.get("changed", False)
-        return (
-            ("已在隔离工作区生成代码差异。" if changed else "本次隔离运行未生成代码差异。")
-            + "任务："
-            + str(result["run_id"])
-            + "。固定检查结果及补丁已保留；完整回归与独立验收未完成，原分支未修改。"
-        )
+            return "编码请求未受理（" + error.code + "）。"
+        return "编码请求已登记。任务：" + str(target["ticket_id"])
 
     def _text(self, input_id: UUID) -> str:
         with self.engine.transaction() as conn:
             return self.engine.source_correlations._input(conn, input_id).text
 
     def run_one(self) -> dict[str, Any] | None:
+        from mgar_v3.super_agent.source_group_recovery import recover_one
+
         scheduler, core = self.engine.source_scheduler, self.engine.source_coding
+        with self.engine.transaction() as conn:
+            queued = conn.execute(
+                "SELECT 1 FROM app.sa_scheduler_queue q JOIN app.sa_coding_bindings b "
+                "USING(project_id,run_id) WHERE q.project_id=%s AND q.state='queued' "
+                "AND b.state='admitted' AND b.profile_sha256=%s LIMIT 1",
+                (self.engine.settings.project_id, self.profile.profile_sha256),
+            ).fetchone()
+        if not queued:
+            return recover_one(self)
         session = scheduler.register_session(
             self.cookie,
             SchedulerSessionRegisterRequest(
@@ -233,9 +245,10 @@ class SourceCodingExperiment:
                 session_id=session["session_id"],
                 expected_config_revision=revision,
             ),
+            coding_only=True,
         )
         if claimed.get("assignment") is None and "assignment_id" not in claimed:
-            return None
+            return recover_one(self)
         assignment_id = claimed["assignment_id"]
         stop = threading.Event()
         keeper = None
@@ -255,7 +268,8 @@ class SourceCodingExperiment:
             )
             with self.engine.transaction() as conn:
                 binding = conn.execute(
-                    "SELECT coding_id,revision FROM app.sa_coding_bindings WHERE run_id=%s",
+                    "SELECT coding_id,revision,input_id,ticket_id FROM app.sa_coding_bindings "
+                    "WHERE run_id=%s",
                     (assignment["run_id"],),
                 ).fetchone()
             if binding is None:
@@ -311,10 +325,18 @@ class SourceCodingExperiment:
                         "source_trial_artifact_available",
                         patch_sha256=sha256(patch.encode()).hexdigest(),
                         changed=bool(patch),
-                        independent_verification="NOT_RUN",
+                        independent_verification=result.get("verification") or "NOT_RUN",
                         original_branch_unchanged=True,
                     )
-                return {**result, "changed": bool(patch), "artifact_directory": str(artifact)}
+                return {
+                    **result,
+                    "run_id": request.run_id,
+                    "input_id": binding["input_id"],
+                    "ticket_id": binding["ticket_id"],
+                    "coding_id": binding["coding_id"],
+                    "changed": bool(patch),
+                    "artifact_directory": str(artifact),
+                }
         finally:
             stop.set()
             if keeper is not None:
@@ -333,12 +355,41 @@ class SourceCodingExperiment:
             scheduler.maintain()
 
 
+def additional_trial_actors(
+    engine: Engine,
+    conn: Connection,
+    source_id: UUID,
+    policy_id: UUID,
+    primary_actor: str,
+    actor_ids: tuple[str, ...],
+) -> tuple[str, ...]:
+    if not actor_ids:
+        return ()
+    current = engine.source_policies._current(conn, policy_id)
+    definition = PolicyDefinition.model_validate(current["definition"])
+    allowed = {item.actor_id for item in definition.selector.actors if item.actor_kind == "human"}
+    requested = set(actor_ids)
+    if not requested <= allowed:
+        raise DomainError("SOURCE_CODING_TRIAL_IDENTITY", "Actor outside source policy", 403)
+    records = conn.execute(
+        "SELECT i.actor_id,p.engine_actor FROM app.source_identities i JOIN "
+        "app.source_principals p USING(principal_id,project_id) WHERE "
+        "i.source_instance_id=%s AND i.actor_kind='human' AND i.revoked_at IS NULL "
+        "AND i.actor_id=ANY(%s)",
+        (source_id, list(requested)),
+    ).fetchall()
+    if {r["actor_id"] for r in records} != requested:
+        raise DomainError("SOURCE_CODING_TRIAL_IDENTITY", "Bound source actors required", 403)
+    return tuple(sorted({r["engine_actor"] for r in records} - {primary_actor}))
+
+
 def install_coding_trial(
     engine: Engine,
     cookie: str,
     *,
     source_id: UUID,
     actor_id: str,
+    additional_actor_ids: tuple[str, ...] = (),
     source_root: Path,
     root: Path,
     upstream_commit: str,
@@ -355,6 +406,7 @@ def install_coding_trial(
     read_paths: tuple[str, ...] = ("v3", "README.md"),
     write_paths: tuple[str, ...] = ("v3/src",),
     maximum_project_micros: int = 2000000,
+    repair_verifier: RepairVerifierConfig | None = None,
 ) -> SourceCodingExperiment:
     maximum_project_micros = validate_owner_trial_limit(maximum_project_micros)
     core, scheduler = engine.source_coding, engine.source_scheduler
@@ -373,6 +425,9 @@ def install_coding_trial(
         if identity is None or policy is None:
             raise DomainError("SOURCE_CODING_TRIAL_IDENTITY", "Bound owner source required", 403)
         actor = identity["engine_actor"]
+        additional = additional_trial_actors(
+            engine, conn, source_id, policy["policy_id"], actor, additional_actor_ids
+        )
     registry = WorkspaceRegistry(root / "registry")
     registration = registry.register_local(source_root, actor=engine.settings.local_actor)
     lock = root / "image-lock.json"
@@ -399,6 +454,7 @@ def install_coding_trial(
         image_id=image_id,
         review_ref="SA22-user-explicit-quality-exception",
         provider_generation="source-owner-trial-v1",
+        additional_actors=additional,
         execution_mode="live",
     )
     driver = H03SchedulerResourceDriver(
@@ -457,6 +513,7 @@ def install_coding_trial(
         driver=driver,
         model=model,
         experimental=True,
+        repair_verifier=repair_verifier,
         objective="完成当前来源中本人明确提出的编码请求。只修改授权现有代码文件，保留固定测试；产物待人工审查。",
         requirements=(
             VerificationRequirement(

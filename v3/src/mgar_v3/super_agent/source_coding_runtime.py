@@ -57,6 +57,7 @@ from mgar_v3.harness.source_coding_adapters import (
     SimpleContextManager,
 )
 from mgar_v3.harness.workspace import TaskWorkspace, WorkspaceManifest
+from mgar_v3.super_agent import source_group_verifier
 from mgar_v3.super_agent.budget_domain import PriceQuote
 from mgar_v3.super_agent.policy_domain import safe_path
 from mgar_v3.super_agent.source_coding_budget import CodingBudgetLedger
@@ -68,6 +69,7 @@ from mgar_v3.super_agent.source_coding_workspace import (
     DurableExistingFileJournal,
     WorkspaceAccess,
 )
+from mgar_v3.super_agent.source_group_verifier import RepairVerifierConfig
 from mgar_v3.super_agent.source_scheduler_domain import SchedulerAssignmentRequest
 
 if TYPE_CHECKING:
@@ -317,6 +319,7 @@ class SourceCodingFixtureProfile:
     max_output_tokens: int = 2048
     reserved_tokens: int = 8192
     experimental: bool = False
+    repair_verifier: RepairVerifierConfig | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -348,6 +351,8 @@ class SourceCodingFixtureProfile:
                     if self.experimental
                     else "source-coding-fixture-acceptance-v1"
                 ),
+                **({"repair_verifier": self.repair_verifier.model_dump(mode="json")}
+                   if self.repair_verifier is not None else {}),
                 "objective": self.objective,
                 "requirements": [item.model_dump(mode="json") for item in self.requirements],
                 "baseline_command": list(self.baseline_command),
@@ -413,10 +418,16 @@ class _SourceContext(SimpleContextManager):
                     conn, self.session.bearer, self.session.request, tree_sha256=tree
                 )
                 clear = self.session.core.fresh_context(conn, mandate)
+                additional: tuple[str, ...] = ()
+                context_revision = mandate.context_sha256
+                if self.session.profile.experimental and self.session.bridge is None:
+                    from mgar_v3.super_agent.source_group_routing import group_context
+
+                    additional, context_revision = group_context(
+                        self.session.core.engine, conn, mandate
+                    )
             if self.session.profile.experimental and self.session.bridge is None:
                 initial_files = self._initial_files(mandate.grant.write_paths, tree)
-        context_revision = mandate.context_sha256
-        additional: tuple[str, ...] = ()
         if self.session.bridge is not None:
             # Follow-up data is freshly attached to every actual model request,
             # without passing Source text through SafePoint.instructions.
@@ -619,6 +630,22 @@ class _ControlledModel:
                 )
         return tuple(replies)
 
+    @contextmanager
+    def _group_send_guard(self, request: ModelRequest) -> Iterator[None]:
+        from mgar_v3.super_agent.source_group_routing import group_context
+
+        session = self.session
+        with session.core.guard(
+            session.bearer, session.request, tree_sha256=session.tree()
+        ) as current:
+            with session.core.engine.transaction() as conn:
+                _, revision = group_context(session.core.engine, conn, current[0])
+                # The coding loop binds its checklist revision after the source digest.
+                source_revision, _, _ = request.context_revision.partition(":")
+                if source_revision != revision:
+                    raise _deny("SOURCE_CODING_FOLLOWUP_CHANGED")
+            yield
+
     def complete(self, request: ModelRequest, cancellation: CancellationToken) -> ModelResponse:
         session = self.session
         if (
@@ -682,11 +709,7 @@ class _ControlledModel:
                 if session.bridge is not None:
                     response = session.bridge.complete(request, cancellation)
                 elif session.profile.experimental:
-                    with guard_trial_model_send(
-                        lambda: session.core.guard(
-                            session.bearer, session.request, tree_sha256=session.tree()
-                        )
-                    ):
+                    with guard_trial_model_send(lambda: self._group_send_guard(request)):
                         cancellation.ensure_active()
                         response = session.profile.model.complete(request, cancellation)
                 else:
@@ -913,11 +936,13 @@ class _EngineFileJournal(DurableExistingFileJournal):
             self.session.bearer, self.session.request, tree_sha256=snapshot.tree_hash
         ):
             _persist_h03_manifest(workspace, snapshot.tree_hash)
-        self.session.journal.known(
-            operation,
-            "ok",
-            digest({"tree": snapshot.tree_hash, "images": sha256(encode(images)).hexdigest()}),
-        )
+        receipt = digest({"tree": snapshot.tree_hash, "images": sha256(encode(images)).hexdigest()})
+        if self.session.profile.experimental and self.session.bridge is None:
+            from mgar_v3.super_agent.source_group_recovery import committed_edit
+
+            committed_edit(self.session, operation, snapshot.tree_hash, receipt)
+        else:
+            self.session.journal.known(operation, "ok", receipt)
         return snapshot
 
     def commit_guarded(
@@ -1645,7 +1670,7 @@ class _Attempt:
             != ("approved_live" if profile.experimental else "controlled_fixture")
             or (profile.experimental and not facts.owner_trial_current)
             or profile.driver.profile_sha256 != self.mandate.worker_profile_sha256
-            or profile.driver.profile.actor != self.mandate.origin.engine_actor
+            or not profile.driver.profile.permits_actor(self.mandate.origin.engine_actor)
             or profile.driver.registration.registration_hash
             != self.mandate.repository.registration_sha256
             or profile.driver.registration.repository.lower() != self.mandate.repository.repository
@@ -1976,6 +2001,18 @@ class SourceCodingRuntime:
             with self.core.engine.transaction() as conn:
                 attempt = self.core.begin_attempt(conn, bearer, request)
             session = _Attempt(self.core, self.profile, bearer, request, attempt, bridge)
+        config = self.profile.repair_verifier
+        baseline = None
+        verifier_issue = "Independent regression requires a frozen verifier and green Worker checks"
+        if config is not None:
+            try:
+                baseline = source_group_verifier.prepare(session, config)
+            except DomainError as error:
+                if not error.code.startswith("GROUP_REPAIR_"):
+                    raise
+                verifier_issue = f"Independent baseline unavailable: {error.code}"
+            except OSError:
+                verifier_issue = "Independent baseline or probe could not be saved before editing"
         session.file_journal.recover(session.workspace)
         if not self.profile.experimental:
             validate_fixture_python(
@@ -2003,9 +2040,30 @@ class SourceCodingRuntime:
         result = loop.run(
             session.task, session.grant, plan, checkpoint=bridge.checkpoint if bridge else None
         )
+        independent: dict[str, Any] | None = None
+        if self.profile.experimental and result.verification is not None:
+            if result.reason == "awaiting_independent_review" and config and baseline:
+                snapshot = session.workspace.snapshot()
+                if snapshot.tree_hash != result.tree_after:
+                    raise _deny("GROUP_REPAIR_STALE_TREE")
+                try:
+                    independent = source_group_verifier.evaluate(
+                        session, config, baseline, snapshot
+                    )
+                except OSError:
+                    independent = source_group_verifier.missing("Independent snapshot unavailable")
+            else:
+                independent = source_group_verifier.missing(verifier_issue)
         with self.core.guard(bearer, request, tree_sha256=session.tree()):
-            if result.verification is not None:
+            if independent is not None:
+                if result.diff.tree_after != result.tree_after:
+                    raise _deny("GROUP_REPAIR_STALE_TREE")
+                source_group_verifier.record(
+                    session, result.tree_after, result.diff.patch, independent
+                )
+            elif result.verification is not None:
                 session.journal.finish(result.tree_after)
+        status = independent["status"] if independent else None
         return {
             "coding_id": request.coding_id,
             "attempt_id": attempt["attempt_id"],
@@ -2013,15 +2071,18 @@ class SourceCodingRuntime:
             "assignment_id": request.assignment_id,
             "epoch": request.epoch,
             "state": "result_recorded" if result.verification is not None else "running",
-            "coding_status": result.status,
-            "reason_code": result.reason,
+            "coding_status": "verified" if status == "verified" else
+                             "failed" if status == "failed" else result.status,
+            "reason_code": "verified_awaiting_review" if status == "verified" else
+                           "independent_regression_failed" if status == "failed" else result.reason,
             "tree_before": result.tree_before,
             "tree_after": result.tree_after,
             "result_sha256": digest(result.model_dump(mode="json")),
             "model_calls": result.model_calls,
             "tool_calls": result.tool_calls,
             "cost_micros": result.cost_micros,
-            "verification": result.verification.status if result.verification else None,
+            "verification": status or (result.verification.status if result.verification else None),
+            **({"independent_evidence": independent} if independent is not None else {}),
             "business_task_completed": False,
             "live_agent": "FAIL_RETAINED_EXPERIMENT" if self.profile.experimental else "NOT_RUN",
             "paid": "original_usage_ledger" if self.profile.experimental else "NOT_RUN",

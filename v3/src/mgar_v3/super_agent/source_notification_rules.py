@@ -22,15 +22,25 @@ def render(facts: NotificationFacts) -> NotificationTemplate:
         "necessary_question": facts.needs_input,
         "review_available": facts.reviewable,
         "critical_fault": facts.critical,
+        "coding_admission": facts.coding_summary is not None,
+        "coding_result": facts.coding_summary is not None,
     }
     if (
-        facts.input_revision != facts.thread_revision
+        (facts.content_class != "coding_admission"
+         and facts.input_revision != facts.thread_revision)
         or not supported[facts.content_class]
         or facts.state == "cancelled"
     ):
         raise DomainError("NOTIFICATION_CAUSE_UNAVAILABLE", "Current verified cause required", 409)
     data_class: Literal["public_summary", "private_summary"] = "public_summary"
-    if facts.conversation_status is not None:
+    if facts.group_reply is not None:
+        if facts.content_class != "necessary_question" or not facts.needs_input:
+            raise DomainError("NOTIFICATION_CAUSE_UNAVAILABLE", "Group reply scope required", 409)
+        data_class = "private_summary"
+        body = facts.group_reply
+    elif facts.coding_summary is not None:
+        body = facts.coding_summary + "\n任务：" + str(facts.ticket_id)
+    elif facts.conversation_status is not None:
         if facts.content_class != "necessary_question" or facts.state != "waiting_input":
             raise DomainError(
                 "NOTIFICATION_CAUSE_UNAVAILABLE", "Current conversation status only", 409
@@ -57,6 +67,16 @@ def render(facts: NotificationFacts) -> NotificationTemplate:
     else:
         body = _TEMPLATES[facts.content_class] + "\n任务：" + str(facts.ticket_id)
     values = facts.model_dump(mode="json")
+    if facts.content_class == "coding_admission":
+        # A queue receipt describes the persisted admission even if a Worker
+        # has already claimed that task by the time the channel is ready.
+        for key in ("state", "execution_epoch", "input_revision", "thread_revision"):
+            values.pop(key)
+    if facts.content_class == "coding_result":
+        # coding_facts fences the recorded evidence against the task's current
+        # epoch. Releasing a finished Worker preserves that exact evidence.
+        values.pop("state")
+        values.pop("execution_epoch")
     if facts.answer_ref is None:
         values.pop("answer_ref")
     if facts.conversation_status is None:

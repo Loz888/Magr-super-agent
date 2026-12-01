@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import ValidationError
 from starlette.responses import Response
 
@@ -20,6 +20,9 @@ from mgar_v3.super_agent.source_coding_domain import (
     CodingModel,
     CodingRunRequest,
 )
+from mgar_v3.super_agent.source_repair_review import repair_review, requester_review
+from mgar_v3.super_agent.source_review_readers import authenticate_reader, permitted_origin
+from mgar_v3.super_agent.source_trial_review import HEADERS as REVIEW_HEADERS
 from mgar_v3.web_access import SESSION_COOKIE, BrowserSession
 
 PREFIX = "/api/v3/source-coding"
@@ -90,6 +93,40 @@ def register(
 
     def response(value: object) -> JSONResponse:
         return JSONResponse(jsonable_encoder(value), headers={"Cache-Control": "no-store"})
+
+    @app.get("/source/coding/reviews/{run_id}", include_in_schema=False)
+    def review(
+        run_id: UUID, request: Request, engine: Annotated[Engine, Depends(authority)],
+    ) -> PlainTextResponse:
+        site = request.headers.get("sec-fetch-site")
+        cookie = request.cookies.get(SESSION_COOKIE, "")
+        path = engine.settings.group_review_readers_file
+        allowed = path is not None and permitted_origin(request, engine.settings.web_public_origin)
+        challenge = {**REVIEW_HEADERS, "WWW-Authenticate": 'Basic realm="Coding review"'}
+        headers = challenge if allowed else REVIEW_HEADERS
+        navigation = (request.headers.get("sec-fetch-mode") == "navigate" and
+                      request.headers.get("sec-fetch-dest") == "document" and
+                      request.headers.get("sec-fetch-user") == "?1")
+        if request.query_params or (site == "cross-site" and not navigation):
+            return PlainTextResponse("需要登录后打开审查页面。", 401, headers=REVIEW_HEADERS)
+        auth = request.headers.getlist("authorization")
+        try:
+            if auth:
+                if not allowed or path is None or len(auth) != 1:
+                    return PlainTextResponse(
+                        "需要登录后打开审查页面。", 401, headers=REVIEW_HEADERS
+                    )
+                text = requester_review(engine, authenticate_reader(path, auth[0]), run_id)
+            elif cookie and site != "cross-site":
+                text = repair_review(engine, cookie, run_id)
+            else:
+                return PlainTextResponse("需要登录后打开审查页面。", 401, headers=headers)
+        except DomainError as error:
+            return PlainTextResponse(
+                "当前授权无法查看此补丁。", error.status,
+                headers=headers if error.status == 401 else REVIEW_HEADERS,
+            )
+        return PlainTextResponse(text, headers=REVIEW_HEADERS)
 
     @app.get(PREFIX + "/capabilities")
     def capabilities(

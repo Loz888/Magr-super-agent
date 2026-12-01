@@ -50,6 +50,7 @@ def test_fresh_case_retry_needs_exact_owner_reviewed_revoked_known_no_write_atte
     env = coding_environment(engine, tmp_path, supplier_hook=denied_read)
     try:
         env.experiment(env.input_id)
+        env.experiment.run_one()
         with engine.transaction() as c:
             prior = c.execute("SELECT * FROM app.sa_coding_bindings").fetchone()
             epoch = engine._run(c, prior["run_id"])["execution_epoch"]

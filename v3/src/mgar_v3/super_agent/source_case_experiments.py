@@ -31,6 +31,7 @@ from mgar_v3.super_agent.source_coding_domain import (
 )
 from mgar_v3.super_agent.source_coding_experiment import (
     SourceCodingExperiment,
+    additional_trial_actors,
 )
 from mgar_v3.super_agent.source_coding_experiment import (
     canonical_request as canonical_request,
@@ -46,6 +47,7 @@ from mgar_v3.super_agent.source_coding_trial import (
     CodingTrial,
     authorize_trial,
 )
+from mgar_v3.super_agent.source_group_verifier import RepairVerifierConfig
 from mgar_v3.super_agent.source_scheduler_domain import ResourceRequest
 from mgar_v3.super_agent.source_scheduler_runtime import (
     H03SchedulerResourceDriver,
@@ -71,6 +73,7 @@ def build_case_experiment(
     *,
     source_id: UUID,
     actor_id: str,
+    additional_actor_ids: tuple[str, ...] = (),
     source_root: Path,
     root: Path,
     upstream_commit: str,
@@ -89,6 +92,7 @@ def build_case_experiment(
     repository_id: int = 1438269299,
     maximum_project_micros: int = 2000000,
     existing_trial: dict[str, Any] | None = None,
+    repair_verifier: RepairVerifierConfig | None = None,
 ) -> SourceCodingExperiment:
     """Install one explicit Owner trial without replacing scheduler configuration.
 
@@ -114,6 +118,9 @@ def build_case_experiment(
         if identity is None or policy is None:
             raise DomainError("SOURCE_CASE_IDENTITY_REQUIRED", "Current owner required", 403)
         actor = identity["engine_actor"]
+        additional = additional_trial_actors(
+            engine, conn, source_id, policy["policy_id"], actor, additional_actor_ids
+        )
     registry = WorkspaceRegistry(root / "registry")
     if existing_trial is None:
         registration = registry.register_local(source_root, actor=engine.settings.local_actor)
@@ -166,6 +173,7 @@ def build_case_experiment(
             image_id=image_id,
             review_ref="SA22-frozen-public-case",
             provider_generation="source-owner-trial-v1",
+            additional_actors=additional,
             execution_mode="live",
         ),
         receipt_root=root / "resource-receipts",
@@ -195,6 +203,7 @@ def build_case_experiment(
         driver=driver,
         model=model,
         experimental=True,
+        repair_verifier=repair_verifier,
         objective=objective,
         requirements=(
             VerificationRequirement(
@@ -314,8 +323,8 @@ class SourceCaseExperiments:
         reviewed_failed_bindings: dict[str, UUID | tuple[UUID, ...]] | None = None,
         reviewed_interrupted_cases: dict[str, ReviewedInterruptedCase] | None = None,
     ):
-        if not cases or len(cases) > 5:
-            raise ValueError("One to five frozen cases required")
+        if len(cases) > 5 or default.engine is not engine:
+            raise ValueError("Expected a default on this Engine and at most five frozen cases")
         self.engine, self.cases, self.default = engine, cases, default
         self.reviewed_failed_bindings = {
             key: (value,) if isinstance(value, UUID) else value
@@ -400,10 +409,10 @@ class SourceCaseExperiments:
             (review.run_id, review.run_id, review.run_id, review.coding_id),
         ).fetchone() is None
 
-    def admit(self, input_id: UUID) -> dict[str, Any] | None:
+    def admit(self, input_id: UUID) -> dict[str, Any]:
         selected = self.case_for(input_id)
         if selected is None:
-            return None
+            return self.default.submit(input_id)
         with self.engine.transaction() as conn:
             duplicates = conn.execute(
                 "SELECT * FROM app.sa_coding_bindings WHERE project_id=%s "
@@ -474,21 +483,38 @@ class SourceCaseExperiments:
             return selected[1].submit(input_id, frozen_request=self.cases[selected[0]][0])
 
     def __call__(self, input_id: UUID) -> str:
+        try:
+            target = self.admit(input_id)
+        except DomainError as error:
+            if error.code == "SOURCE_CASE_ALREADY_REGISTERED":
+                return "本项实验已有登记输入，请查看原任务。"
+            return "编码请求未受理（" + error.code + "）。"
+        return "编码请求已登记。任务：" + str(target["ticket_id"])
+
+    def run_one(self) -> dict[str, Any] | None:
+        """Only the independent worker selects and installs a driver for an admitted profile."""
         with self._lock:
-            selected = self.case_for(input_id)
-            experiment = selected[1] if selected else self.default
-            if selected:
-                try:
-                    self.admit(input_id)
-                except DomainError as error:
-                    if error.code != "SOURCE_CASE_ALREADY_REGISTERED":
-                        raise
-                    return "本项实验已有登记输入，本次未重复运行编码。请查看原任务。"
-            # Admissions never replace these pointers. The execution lock and
-            # existing one-worker capacity keep each live attempt on its own profile.
-            self.engine.source_scheduler.driver = experiment.runtime_profile.driver
-            self.engine.source_coding.runtime = SourceCodingRuntime(
-                self.engine.source_coding, experiment.runtime_profile
-            )
-            frozen_request = self.cases[selected[0]][0] if selected else None
-            return experiment(input_id, frozen_request=frozen_request)
+            profiles = {self.default.profile.profile_sha256: self.default}
+            profiles.update({e.profile.profile_sha256: e for _, e in self.cases.values()})
+            with self.engine.transaction() as conn:
+                queued = conn.execute(
+                    "SELECT b.profile_sha256 FROM app.sa_scheduler_queue q "
+                    "JOIN app.sa_coding_bindings b USING(project_id,run_id) "
+                    "WHERE q.project_id=%s AND q.state='queued' AND b.state='admitted' "
+                    "AND b.profile_sha256=ANY(%s) GROUP BY b.profile_sha256 "
+                    "ORDER BY min(q.enqueued_at),b.profile_sha256",
+                    (self.engine.settings.project_id, list(profiles)),
+                ).fetchall()
+            # A released assignment with a durable edit has no open queue row.
+            # Give ready topics priority, then let installed profiles check for recovery.
+            ordered = dict.fromkeys([*(row["profile_sha256"] for row in queued), *profiles])
+            for profile in ordered:
+                experiment = profiles[profile]
+                self.engine.source_scheduler.driver = experiment.runtime_profile.driver
+                self.engine.source_coding.runtime = SourceCodingRuntime(
+                    self.engine.source_coding, experiment.runtime_profile
+                )
+                result = experiment.run_one()
+                if result is not None:
+                    return result
+            return None

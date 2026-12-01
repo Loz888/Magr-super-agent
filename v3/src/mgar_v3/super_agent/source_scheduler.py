@@ -1011,7 +1011,9 @@ class SourceScheduler:
             ),
         )
 
-    def claim(self, bearer: str, request: SchedulerClaimRequest) -> Row:
+    def claim(
+        self, bearer: str, request: SchedulerClaimRequest, *, coding_only: bool = False
+    ) -> Row:
         with self.engine.transaction() as conn:
             self._conn(conn)
             if not self._ready(conn):
@@ -1036,11 +1038,20 @@ class SourceScheduler:
                 self._authority(conn, previous, self._request(previous), preparing=True)
                 return self._claim_view(conn, previous)
             self._budgets(conn)
-            queue_rows = conn.execute(
-                "SELECT * FROM app.sa_scheduler_queue WHERE project_id=%s AND state='queued' "
-                "ORDER BY enqueued_at,queue_id LIMIT 256 FOR UPDATE",
-                (self.project,),
-            ).fetchall()
+            if coding_only:
+                queue_rows = conn.execute(
+                    "SELECT q.* FROM app.sa_scheduler_queue q JOIN app.sa_coding_bindings b "
+                    "USING(project_id,run_id) WHERE q.project_id=%s AND q.state='queued' "
+                    "AND b.state='admitted' AND b.profile_sha256=%s "
+                    "ORDER BY q.enqueued_at,q.queue_id LIMIT 256 FOR UPDATE OF q",
+                    (self.project, session["profile_sha256"]),
+                ).fetchall()
+            else:
+                queue_rows = conn.execute(
+                    "SELECT * FROM app.sa_scheduler_queue WHERE project_id=%s AND state='queued' "
+                    "ORDER BY enqueued_at,queue_id LIMIT 256 FOR UPDATE",
+                    (self.project,),
+                ).fetchall()
             candidates = []
             for row in queue_rows:
                 eligible = False
@@ -1738,7 +1749,11 @@ class SourceScheduler:
                     raise
         # Original R1 has no public pause API. Preserve the original pause facts
         # on the held connection with an exact old-epoch CAS, never a new Run.
-        invalidated = self.engine._invalidate_proposals(conn, run["run_id"])
+        invalidated = self.engine._invalidate_proposals(
+            conn, run["run_id"],
+            preserve_coding_replies=(reason == "OWNER_DRAIN" and
+                                     run["graph_version"] == "source-coding-v1"),
+        )
         updated = conn.execute(
             "UPDATE app.runs SET status='paused',execution_epoch=execution_epoch+1,"
             "proposal_generation=proposal_generation+%s,reason_code=%s "

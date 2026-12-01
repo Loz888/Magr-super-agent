@@ -53,6 +53,7 @@ def test_fresh_request_reuses_trial_after_exact_reviewed_local_no_send(engine, t
     env = coding_environment(engine, tmp_path, supplier_hook=supplier)
     try:
         env.experiment(env.input_id)
+        env.experiment.run_one()
         with engine.transaction() as conn:
             prior = conn.execute("SELECT * FROM app.sa_coding_bindings").fetchone()
             original_run = engine._run(conn, prior["run_id"])
