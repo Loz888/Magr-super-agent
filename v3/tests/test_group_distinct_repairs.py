@@ -178,7 +178,7 @@ def test_two_different_defects_survive_worker_restart_and_reach_each_requester(
     physical = tmp_path / "controlled-model-calls"
     changes = {
         FIRST_REQUEST: SOURCE.replace("sum(values) - 2", "sum(values)"),
-        RANGE_REQUEST: SOURCE.replace("range(start, end)", "range(start, end + 1)"),
+        RANGE_REQUEST: SOURCE.replace("list(range(start, end))", "list(range(start, end + 1))"),
     }
 
     def supplier(request):
