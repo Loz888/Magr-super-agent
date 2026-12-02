@@ -12,6 +12,7 @@ from sa13_runtime_support import GOOD, WRONG
 from sa22_coding_support import coding_environment
 
 import mgar_v3.super_agent.source_coding_runtime as coding_runtime
+from mgar_v3.domain import DomainError
 from mgar_v3.super_agent.source_coding_domain import CodingCancelRequest
 
 
@@ -90,16 +91,27 @@ def test_private_process_permissions_red_output_and_derived_lease_follow_origina
     try:
         env = coding_environment(engine, tmp_path, supplier_hook=supplier)
         holder["env"] = env
-        env.experiment(env.input_id)
-        env.experiment.run_one()
+        admission = env.experiment(env.input_id)
+        if revoke:
+            with pytest.raises(DomainError) as fenced:
+                env.experiment.run_one()
+            assert fenced.value.code == "SOURCE_CODING_AUTHORITY_FENCED"
+        else:
+            env.experiment.run_one()
         with engine.transaction() as conn:
+            binding = conn.execute(
+                "SELECT ticket_id,state,reason_code FROM app.sa_coding_bindings WHERE input_id=%s",
+                (env.input_id,),
+            ).fetchone()
             writes = conn.execute(
                 "SELECT step_key FROM app.sa_coding_operations WHERE capability='write'"
             ).fetchall()
             unsettled = conn.execute(
                 "SELECT count(*)n FROM app.usage_calls WHERE status<>'known'"
             ).fetchone()["n"]
+        assert admission == "编码请求已登记。任务：" + str(binding["ticket_id"])
         if revoke:
+            assert (binding["state"], binding["reason_code"]) == ("revoked", "OWNER_CANCELLED")
             assert len(writes) == 1
             assert len(seen) == 5
             # Revocation committed inside the final send guard, before the

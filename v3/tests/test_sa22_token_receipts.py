@@ -95,7 +95,9 @@ def test_scoped_thinking_reserves_actual_wire_bound_and_settles_canonical_tokens
         with engine.transaction() as conn:
             rows = conn.execute("SELECT status,usage FROM app.usage_calls").fetchall()
         if known:
-            assert len(seen) >= 4 and len(rows) == len(seen)
+            # The three physical requests read, edit and run the fixed tests.
+            # A green public receipt ends model billing for this trial.
+            assert len(seen) == len(rows) == len(reservations) == 3
             assert all(row["status"] == "known" for row in rows)
             assert all(row["usage"]["prompt_tokens"] == row["usage"]["input_tokens"] == 100
                        for row in rows)

@@ -84,9 +84,8 @@ def test_live_worker_sees_actual_scope_and_edit_hashes_without_expanding_authori
         result = json.loads(result_file.read_text())
         assert result["business_task_completed"] is False
         if operation == "edit_from_read_receipt":
-            # The intentionally incomplete trial Verifier may ask for another
-            # response; it must not turn green merely because the public test did.
-            assert 4 <= len(seen) <= env.experiment.runtime_profile.limits.max_model_calls
+            assert len(seen) == 3
+            assert result["reason_code"] == "awaiting_independent_review"
             assert result["verification"] == "incomplete"
             assert result["tree_before"] != result["tree_after"]
             assert "编码请求已登记" in text

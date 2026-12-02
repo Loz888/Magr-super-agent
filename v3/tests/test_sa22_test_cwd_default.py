@@ -51,14 +51,20 @@ def test_test_command_default_cwd_uses_the_signed_profile_before_scope_check(eng
         assert result["tree_after"] != result["tree_before"]
         assert result["verification"] == "incomplete"
         assert result["business_task_completed"] is False
-        assert result["coding_status"] not in {"denied", "unknown"}
+        assert result["reason_code"] == "awaiting_independent_review"
         with engine.transaction() as conn:
             commands = conn.execute(
                 "SELECT result_code FROM app.sa_coding_operations "
                 "WHERE capability='execute' AND step_key NOT LIKE '%:baseline'"
             ).fetchall()
+            verification = conn.execute(
+                "SELECT tests_run,tests_failed FROM app.sa_coding_verifications "
+                "WHERE coding_id=%s AND tree_sha256=%s",
+                (result["coding_id"], result["tree_after"]),
+            ).fetchone()
         # The operation journal uses "ok" for an observed passed Broker receipt.
         assert commands and any(item["result_code"] == "ok" for item in commands)
-        assert len(seen) >= 4
+        assert verification == {"tests_run": 2, "tests_failed": 0}
+        assert len(seen) == 3
     finally:
         env.close()

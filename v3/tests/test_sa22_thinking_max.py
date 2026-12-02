@@ -172,7 +172,8 @@ def test_code_thinking_replays_exact_scoped_encrypted_history_across_actual_tool
         env.experiment(env.input_id)
         env.experiment.run_one()
         result = json.loads(next(env.experiment.artifacts.glob("*/result.json")).read_text())
-        assert 4 <= len(seen) <= 8 and encrypted_observed
+        assert len(seen) == 3 and len(encrypted_observed) == 2
+        assert result["reason_code"] == "awaiting_independent_review"
         assert result["tree_before"] != result["tree_after"]
         assert result["verification"] == "incomplete" and result["business_task_completed"] is False
         with engine.transaction() as c:
