@@ -61,6 +61,8 @@ group.json 的原生配置类型为 `mgar_v3.super_agent.source_group_service.Gr
 - `coding_model.unknown_calls` 与 `unknown_reserved_micros` 来自本源编码 Run 的实际模型账本，`outstanding_reserved_micros` 总计 reserved 与 unknown 占款；金额单位为百万分之一美元。
 - `replies.pending` 计 ready 与 dispatching，`failed`、`unknown` 对应失败与待核对的 Outbox。`latest_failure_code` 记录最近拒收、回执未知、授权阻断或恢复待核对的结果码，`latest_failure_at` 给出发生时间。各项取样只读元数据，不打开消息正文。
 
+同一仓库里有多个缺陷时，负责人可在同一份 `repair_verifier` 中预置 `additional_probes`。每项填写 `probe_asset_sha256`、`probe_id`、`case_ids`、`expected_failure_id` 和该回归专用的 `requirement_sha256s`。需求摘要只能指向一份回归。所有回归共用已签署的仓库、基线、原测试、镜像和两库版本。Worker 领取任务和恢复已保存的编辑时，都按该任务的当前需求选择回归。
+
 ## 受控复跑
 
 从源码执行 `make setup`、启动测试专用 PostgreSQL 和 Redis 后，用 `.venv/bin/pytest -q tests/test_sa22_group_service.py` 验证 PG 路由、两次独立启动、续期及撤权。完整工程候选还需要实际 Docker 回归、跨库证据和故障用例。真实长连接、两用户实群回执、独立操作者主机重启与 72 小时运行按试用计划另外记录。

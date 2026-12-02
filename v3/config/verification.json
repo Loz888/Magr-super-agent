@@ -2743,6 +2743,16 @@
       "scope": "Cloud group engineering and fault qualification. Continuous window, independent routing holdout, live pilot and formal release are tracked separately."
     }
   },
+  "SA22-CLOUD-DISTINCT-REPAIRS": {
+    "tests": [
+      "tests/test_group_distinct_repairs.py"
+    ],
+    "timeout_seconds": 1200,
+    "components": {
+      "scope": "Two original Feishu topics, one repository and slot, two separately frozen defects on one baseline and controlled platform receipts",
+      "recovery": "Terminate the second Worker after its committed edit and recover its own probe, patch, review and ledger through a fresh Engine"
+    }
+  },
   "SA22-CLOUD-CALLERS": {
     "tests": [
       "tests/test_sa22_await_independent.py",

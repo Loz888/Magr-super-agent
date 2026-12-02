@@ -297,7 +297,8 @@ class GroupService:
                         "image_id": profile.image_id,
                         "maximum_project_micros": profile.maximum_project_micros,
                         "independent_verifier": bool(
-                            profile.repair_verifier and profile.repair_verifier.requirement_sha256s
+                            profile.repair_verifier and (profile.repair_verifier.requirement_sha256s
+                                                       or profile.repair_verifier.additional_probes)
                         ),
                     }
                 )

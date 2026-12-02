@@ -2040,7 +2040,7 @@ class SourceCodingRuntime:
         verifier_issue = "Independent regression requires a frozen verifier and green Worker checks"
         if config is not None:
             try:
-                baseline = source_group_verifier.prepare(session, config)
+                config, baseline = source_group_verifier.prepare(session, config)
             except DomainError as error:
                 if not error.code.startswith("GROUP_REPAIR_"):
                     raise

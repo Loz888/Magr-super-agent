@@ -34,8 +34,29 @@ Commit = Annotated[str, Field(pattern=r"^[a-f0-9]{40}$")]
 CaseId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.:-]{1,100}$")]
 
 
-class RepairVerifierConfig(Model):
-    """Approved freeze for one original code tree and a verifier-owned test asset."""
+class FrozenRepairProbe(Model):
+    """One controller-owned regression and the exact requirements it can verify."""
+
+    probe_asset_sha256: Hash
+    probe_id: CaseId
+    case_ids: tuple[CaseId, ...] = Field(min_length=1, max_length=128)
+    expected_failure_id: CaseId
+    requirement_sha256s: tuple[Hash, ...] = Field(
+        default=(), max_length=128, exclude_if=lambda value: not value
+    )
+
+    @model_validator(mode="after")
+    def validate_probe(self) -> Self:
+        if (self.expected_failure_id not in self.case_ids
+                or len(set(self.case_ids)) != len(self.case_ids)):
+            raise ValueError("Freeze a distinct case list and its expected failing assertion")
+        if len(self.requirement_sha256s) != len(set(self.requirement_sha256s)):
+            raise ValueError("Approved requirement hashes must be distinct")
+        return self
+
+
+class RepairVerifierConfig(FrozenRepairProbe):
+    """Owner-signed probes for one original repository, tree and environment."""
 
     python: Path
     harness_checkout: Path
@@ -50,21 +71,17 @@ class RepairVerifierConfig(Model):
     harness_commit: Commit
     image_id: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
     existing_tests_hash: Hash
-    probe_asset_sha256: Hash
-    probe_id: CaseId
-    case_ids: tuple[CaseId, ...] = Field(min_length=1, max_length=128)
-    expected_failure_id: CaseId
-    requirement_sha256s: tuple[Hash, ...] = Field(
+    additional_probes: tuple[FrozenRepairProbe, ...] = Field(
         default=(), max_length=128, exclude_if=lambda value: not value
     )
 
     @model_validator(mode="after")
     def validate_freeze(self) -> Self:
-        if (self.expected_failure_id not in self.case_ids
-                or len(set(self.case_ids)) != len(self.case_ids)):
-            raise ValueError("Freeze a distinct case list and its expected failing assertion")
-        if len(self.requirement_sha256s) != len(set(self.requirement_sha256s)):
-            raise ValueError("Approved requirement hashes must be distinct")
+        assigned = set(self.requirement_sha256s)
+        for probe in self.additional_probes:
+            if not probe.requirement_sha256s or assigned.intersection(probe.requirement_sha256s):
+                raise ValueError("Regressions require exclusively assigned requirements")
+            assigned.update(probe.requirement_sha256s)
         if any(not path.is_absolute() for path in (
             self.python, self.harness_checkout, self.state_root, self.probe_root, self.image_lock,
         )):
@@ -72,6 +89,14 @@ class RepairVerifierConfig(Model):
         if self.super_agent_checkout is not None and not self.super_agent_checkout.is_absolute():
             raise ValueError("Super-Agent checkout must be absolute")
         return self
+
+    def for_requirement(self, requirement: str) -> RepairVerifierConfig | None:
+        if requirement in self.requirement_sha256s:
+            return self
+        for probe in self.additional_probes:
+            if requirement in probe.requirement_sha256s:
+                return self.model_copy(update={**probe.model_dump(), "additional_probes": ()})
+        return None
 
 
 def requirement_sha256(text: str) -> str:
@@ -187,10 +212,11 @@ def _current_super_agent(config: RepairVerifierConfig) -> bool:
         return False
 
 
-def prepare(session: _Attempt, config: RepairVerifierConfig) -> Path:
+def prepare(session: _Attempt, registry: RepairVerifierConfig) -> tuple[RepairVerifierConfig, Path]:
     with session.core.engine.transaction() as conn:
         scope = current_requirement(session.core, conn, session.mandate)
-    if scope not in config.requirement_sha256s:
+    config = registry.for_requirement(scope)
+    if config is None:
         raise DomainError("GROUP_REPAIR_REQUIREMENT", "No frozen regression for this task", 409)
     repository = session.mandate.repository
     if (config.repository != repository.repository or config.base_commit != repository.base_commit
@@ -210,7 +236,7 @@ def prepare(session: _Attempt, config: RepairVerifierConfig) -> Path:
         if snapshot.tree_hash != config.baseline_tree:
             raise DomainError("GROUP_REPAIR_BASELINE", "Original pre-edit snapshot missing", 409)
         _tree(snapshot, baseline)
-    return baseline
+    return config, baseline
 
 
 def _invoke(config: RepairVerifierConfig, *args: str) -> dict[str, Any]:
@@ -300,9 +326,12 @@ def record(session: _Attempt, tree: str, report: dict[str, Any]) -> dict[str, An
             raise DomainError("GROUP_REPAIR_STALE_TREE", "Patch tree changed", 409)
         if report["status"] in {"verified", "failed"}:
             scope = current_requirement(session.core, conn, session.mandate)
-            config = session.profile.repair_verifier
-            if (config is None or scope not in config.requirement_sha256s
-                    or report.get("matched_requirement_sha256") != scope):
+            registry = session.profile.repair_verifier
+            config = registry.for_requirement(scope) if registry else None
+            if (config is None or report.get("matched_requirement_sha256") != scope
+                    or report.get("request") != repair_request(
+                        config, ticket_id=target.ticket_id, run_id=request.run_id,
+                        coding_id=request.coding_id, epoch=request.epoch, tree=tree)):
                 report = unmatched_requirement()
         save_result(conn, project_id=target.project_id, run_id=request.run_id,
                     ticket_id=target.ticket_id, coding_id=request.coding_id,

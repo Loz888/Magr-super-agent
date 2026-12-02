@@ -36,7 +36,7 @@ sys.exit(0 if state=='passed' else 1)
 """
 
 
-def configure_verifier(engine, tmp_path, monkeypatch, independent=True):
+def configure_verifier(engine, tmp_path, monkeypatch, independent=True, *, additional=()):
     built = json.loads(LOCK.read_bytes())["image_id"]
     monkeypatch.setattr(support, "IMAGE", built)
     install = support.install_coding_trial
@@ -49,6 +49,11 @@ def configure_verifier(engine, tmp_path, monkeypatch, independent=True):
         asset = registry / sha / "probe.py"
         asset.parent.mkdir(parents=True)
         asset.write_text(PROBE)
+        for probe, code in additional:
+            assert hashlib.sha256(code.encode()).hexdigest() == probe.probe_asset_sha256
+            extra = registry / probe.probe_asset_sha256 / "probe.py"
+            extra.parent.mkdir()
+            extra.write_text(code)
         if independent:
             kwargs["repair_verifier"] = RepairVerifierConfig(
                 python=PYTHON,
@@ -75,6 +80,7 @@ def configure_verifier(engine, tmp_path, monkeypatch, independent=True):
                 requirement_sha256s=tuple(
                     requirement_sha256(text) for text in (FIRST_REQUEST, SECOND_REQUEST)
                 ),
+                additional_probes=tuple(probe for probe, _ in additional),
             )
         return install(*args, **kwargs)
 

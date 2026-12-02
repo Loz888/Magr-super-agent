@@ -153,16 +153,18 @@ def _recover(experiment: SourceCodingExperiment, attempt_id: UUID) -> dict[str, 
             raise DomainError(
                 "GROUP_RECOVERY_TREE", "Saved workspace differs from edit receipt", 409
             )
-        config = experiment.runtime_profile.repair_verifier
+        registry = experiment.runtime_profile.repair_verifier
+        config = registry.for_requirement(row["requirement_sha256"]) if registry else None
         report = missing("Independent verifier was not frozen before the original Worker edit")
         if unresolved:
             report = missing("Pending model cost or edit outcome requires reconciliation")
-        elif config and (
+        elif registry and (
             row["requirement_sha256"] != edit.get("requirement_sha256")
-            or row["requirement_sha256"] not in config.requirement_sha256s
+            or config is None
         ):
             report = unmatched_requirement()
-        elif config and digest(config.model_dump(mode="json")) == edit["verifier_freeze"]:
+        elif (registry and config
+              and digest(registry.model_dump(mode="json")) == edit["verifier_freeze"]):
             baseline = (
                 config.state_root
                 / str(row["run_id"])
